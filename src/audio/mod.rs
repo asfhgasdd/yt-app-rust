@@ -679,13 +679,21 @@ fn audio_worker_loop(
                                 shared.played_frames.store(0, Ordering::Relaxed);
                                 shared.position_ms.store(actual_ms, Ordering::Relaxed);
                                 // Rewinding a finished track resumes playback cleanly instead of getting stuck!
+                                // When already playing on an open WASAPI stream, keep the SAME stream
+                                // (zero WASAPI teardown/click/stall during scrubbing!).
                                 if was_eof || shared.playing.load(Ordering::Relaxed) {
                                     if stream.is_none() {
                                         stream = open_cpal_stream(&shared);
+                                        prebuffer_initial_audio(dec, &shared);
+                                        shared.playing.store(true, Ordering::SeqCst);
+                                        start_fresh_stream(&mut stream, &shared, false);
+                                    } else if was_eof {
+                                        prebuffer_initial_audio(dec, &shared);
+                                        shared.playing.store(true, Ordering::SeqCst);
+                                        start_fresh_stream(&mut stream, &shared, false);
+                                    } else {
+                                        prebuffer_initial_audio(dec, &shared);
                                     }
-                                    prebuffer_initial_audio(dec, &shared);
-                                    shared.playing.store(true, Ordering::SeqCst);
-                                    start_fresh_stream(&mut stream, &shared, false);
                                     last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
                                     last_cb_at = Instant::now();
                                 }
@@ -776,7 +784,9 @@ fn audio_worker_loop(
                             shared.duration_ms.store(duration_ms, Ordering::Relaxed);
                             shared.has_active_decoder.store(true, Ordering::SeqCst);
 
-                            if autoplay {
+                            // If video frame #1 already arrived while open_decoder was running,
+                            // shared.playing will already be true — start WASAPI immediately!
+                            if autoplay || shared.playing.load(Ordering::SeqCst) {
                                 // Open a brand-new WASAPI stream on the current default device,
                                 // pre-decode ~120ms of audio at its exact rate/channels, then start!
                                 stream = open_cpal_stream(&shared);

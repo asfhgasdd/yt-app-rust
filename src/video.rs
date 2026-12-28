@@ -70,6 +70,10 @@ enum VideoCmd {
     Stop {
         generation: u64,
     },
+    Seek {
+        generation: u64,
+        target_ms: u64,
+    },
     Shutdown,
 }
 
@@ -156,6 +160,16 @@ impl VideoEngine {
     pub fn sync_audio_clock(&self, pos_ms: u64, is_playing: bool) {
         self.audio_pos_ms.store(pos_ms, Ordering::Relaxed);
         self.audio_playing.store(is_playing, Ordering::Relaxed);
+    }
+
+    /// Explicitly seek the active video decoder immediately (coalesced on rapid scrub drags!).
+    pub fn seek_ms(&self, target_ms: u64) {
+        let gen = self.generation.load(Ordering::SeqCst);
+        self.audio_pos_ms.store(target_ms, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(VideoCmd::Seek {
+            generation: gen,
+            target_ms,
+        });
     }
 
     pub fn set_target_dimensions(&self, w: u32, h: u32) {
@@ -423,9 +437,12 @@ fn video_worker_loop(
 
     #[cfg(windows)]
     let mut standby_gpu_ctx: Option<(crate::video_gpu::ReusableGpuCtx, Instant)> = None;
+    let mut pending_cmd: Option<VideoCmd> = None;
 
     loop {
-        let cmd_opt = if active.is_none() {
+        let cmd_opt = if let Some(c) = pending_cmd.take() {
+            Some(c)
+        } else if active.is_none() {
             #[cfg(windows)]
             if let Some((_, stashed_at)) = standby_gpu_ctx.as_ref() {
                 let rem = Duration::from_secs(30).saturating_sub(stashed_at.elapsed());
@@ -464,6 +481,47 @@ fn video_worker_loop(
         if let Some(cmd) = cmd_opt {
             match cmd {
                 VideoCmd::Shutdown => break,
+                VideoCmd::Seek {
+                    generation: seek_gen,
+                    mut target_ms,
+                } => {
+                    // Coalesce rapid scrub-drag seeks to the latest timestamp!
+                    while let Ok(next_cmd) = cmd_rx.try_recv() {
+                        match next_cmd {
+                            VideoCmd::Seek {
+                                generation: g2,
+                                target_ms: t2,
+                            } if g2 == seek_gen => {
+                                target_ms = t2;
+                            }
+                            other => {
+                                pending_cmd = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if seek_gen == generation.load(Ordering::SeqCst) {
+                        if let Some(ref mut backend) = active {
+                            last_seek_at = Instant::now();
+                            consecutive_read_errors = 0;
+                            if seek_backend(backend, target_ms) {
+                                publish_initial(
+                                    backend,
+                                    &latest_frame,
+                                    &active_stats,
+                                    &target_w,
+                                    &target_h,
+                                    &upscale_mode_u8,
+                                    &vsr_strength,
+                                    &cas_sharpness_bits,
+                                    &hdr_mode_u8,
+                                );
+                                last_published_at = Instant::now();
+                            }
+                        }
+                    }
+                    continue;
+                }
                 VideoCmd::Stop { generation: stop_gen } => {
                     // Stash warm D3D11/VideoProcessor context for up to 30s so returning to Home
                     // and clicking the next video opens with 0 ms GPU init (auto-drops to 0 MB VRAM after 30s!).

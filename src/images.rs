@@ -220,6 +220,12 @@ impl ImageCache {
         self.get_or_load_sized(local_path, url, 1280, CacheTier::Hero, "ban", false)
     }
 
+    /// Full-resolution YouTube Storyboard Sprite Sheet for 1:1 timeline scrubbing previews
+    /// (loaded lazily on scrubber hover into the bounded Hero LRU cache).
+    pub fn get_or_load_storyboard(&mut self, url: &str) -> Option<TextureHandle> {
+        self.get_or_load_sized(None, Some(url), 2048, CacheTier::Hero, "sb", false)
+    }
+
     /// Full Retina hero artwork (`544×544`) for Playlist cover & Now Playing view,
     /// also generating its silky `96×96` blurred cover backdrop automatically.
     pub fn get_or_load_hi_res(

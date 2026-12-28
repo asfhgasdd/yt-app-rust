@@ -1233,18 +1233,54 @@ pub fn render_video_player_box(
                 .find(|c| hs >= c.start_secs)
                 .map(|c| c.title.as_str());
             let time_txt = format_duration(hs as u64);
+
+            // 1:1 YouTube Desktop 160x90 Storyboard Sprite Sheet Scrubbing Preview!
+            let sb_frame = v
+                .video_bundle
+                .and_then(|b| b.storyboard.as_ref())
+                .and_then(|sb| sb.frame_for_secs(hs, v.dur_secs));
+            let pw = 160.0_f32;
+            let ph = 90.0_f32;
+            let cx = pt.x.clamp(bar_r.left() + pw * 0.5, bar_r.right() - pw * 0.5);
+            let extra_h = if hover_ch.is_some() { 38.0 } else { 22.0 };
+            let preview_r = Rect::from_min_size(
+                pos2(cx - pw * 0.5, (ty - 14.0 - extra_h - ph).max(vrect.top() + 8.0)),
+                vec2(pw, ph),
+            );
+
+            if let Some((sheet_url, [u0, v0, u1, v1])) = sb_frame {
+                // Crisp dark backing + subtle shadow + 2px white YouTube border
+                p.rect_filled(
+                    preview_r.expand(2.0),
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 195),
+                );
+                if let Some(tex) = v.images.get_or_load_storyboard(&sheet_url) {
+                    let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1, v1));
+                    p.image(tex.id(), preview_r, uv, Color32::WHITE);
+                } else {
+                    p.rect_filled(preview_r, CornerRadius::same(6), Color32::from_rgb(24, 24, 24));
+                }
+                p.rect_stroke(
+                    preview_r,
+                    CornerRadius::same(6),
+                    Stroke::new(2.0_f32, Color32::from_rgb(245, 245, 245)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+
             if let Some(ch_title) = hover_ch {
-                let ch_short = clamp_single_line(ch_title, 42);
-                let tip_w = (ch_short.chars().count() as f32 * 6.8 + 20.0).clamp(84.0, 290.0);
+                let ch_short = clamp_single_line(ch_title, 32);
+                let tip_w = (ch_short.chars().count() as f32 * 6.8 + 16.0).clamp(84.0, 220.0);
                 let tip_r = Rect::from_center_size(
-                    pos2(pt.x.clamp(bar_r.left() + tip_w * 0.5, bar_r.right() - tip_w * 0.5), ty - 26.0),
-                    vec2(tip_w, 36.0),
+                    pos2(cx.clamp(bar_r.left() + tip_w * 0.5, bar_r.right() - tip_w * 0.5), ty - 26.0),
+                    vec2(tip_w, 34.0),
                 );
                 p.rect_filled(tip_r, CornerRadius::same(6), Color32::from_rgba_unmultiplied(15, 15, 15, 232));
-                p.text(pos2(tip_r.center().x, tip_r.top() + 11.0), egui::Align2::CENTER_CENTER, ch_short, egui::FontId::proportional(11.5), Color32::WHITE);
-                p.text(pos2(tip_r.center().x, tip_r.bottom() - 9.0), egui::Align2::CENTER_CENTER, time_txt, egui::FontId::proportional(11.0), TEXT_SECONDARY);
+                p.text(pos2(tip_r.center().x, tip_r.top() + 10.0), egui::Align2::CENTER_CENTER, ch_short, egui::FontId::proportional(11.5), Color32::WHITE);
+                p.text(pos2(tip_r.center().x, tip_r.bottom() - 8.5), egui::Align2::CENTER_CENTER, time_txt, egui::FontId::proportional(11.0), TEXT_SECONDARY);
             } else {
-                let tip_r = Rect::from_center_size(pos2(pt.x.clamp(bar_r.left() + 26.0, bar_r.right() - 26.0), ty - 18.0), vec2(52.0, 20.0));
+                let tip_r = Rect::from_center_size(pos2(cx, ty - 18.0), vec2(52.0, 20.0));
                 p.rect_filled(tip_r, CornerRadius::same(4), Color32::from_rgba_unmultiplied(15, 15, 15, 225));
                 p.text(tip_r.center(), egui::Align2::CENTER_CENTER, time_txt, egui::FontId::proportional(11.5), Color32::WHITE);
             }

@@ -1143,10 +1143,12 @@ impl YtApp {
             KeybindAction::SeekForward => {
                 let t = (self.audio.position_secs() + 10.0).min(self.audio.duration_secs().max(0.0));
                 self.audio.seek_secs(t);
+                self.video.seek_ms((t * 1000.0) as u64);
             }
             KeybindAction::SeekBackward => {
                 let t = (self.audio.position_secs() - 10.0).max(0.0);
                 self.audio.seek_secs(t);
+                self.video.seek_ms((t * 1000.0) as u64);
             }
             KeybindAction::TogglePip => self.toggle_pip(),
             KeybindAction::TogglePipGhost => {
@@ -1288,8 +1290,12 @@ impl YtApp {
                 PipEvent::SeekDelta(d) => {
                     let t = (self.audio.position_secs() + d).clamp(0.0, self.audio.duration_secs().max(0.0));
                     self.audio.seek_secs(t);
+                    self.video.seek_ms((t * 1000.0) as u64);
                 }
-                PipEvent::SeekTo(t) => self.audio.seek_secs(t),
+                PipEvent::SeekTo(t) => {
+                    self.audio.seek_secs(t);
+                    self.video.seek_ms((t * 1000.0) as u64);
+                }
                 PipEvent::NextVideo => self.play_next_related(),
                 PipEvent::VolumeDelta(dv) => {
                     let v = (self.settings.volume + dv).clamp(0.0, 1.0);
@@ -2268,7 +2274,10 @@ impl YtApp {
                 }
                 UiIntent::PlayNext => self.play_next_related(),
                 UiIntent::PlayPrev => self.handle_keybind_action(KeybindAction::PrevVideo),
-                UiIntent::SeekTo(sec) => self.audio.seek_secs(sec),
+                UiIntent::SeekTo(sec) => {
+                    self.audio.seek_secs(sec);
+                    self.video.seek_ms((sec * 1000.0) as u64);
+                }
                 UiIntent::SetVolume(vol) => {
                     self.settings.volume = vol;
                     self.settings.muted = vol <= 0.001;

@@ -812,10 +812,124 @@ impl ResolvedVideoStream {
     }
 }
 
+/// Single resolution level inside YouTube's `playerStoryboardSpecRenderer.spec` sprite sheets.
+#[derive(Debug, Clone)]
+pub struct StoryboardLevel {
+    pub base_url: String,
+    pub level_idx: usize,
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub frame_count: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub interval_ms: u64,
+    pub name: String,
+    pub sigh: String,
+}
+
+/// Parsed YouTube timeline scrubbing storyboard specification (powers 1:1 `160x90` hover previews!).
+#[derive(Debug, Clone)]
+pub struct StoryboardSpec {
+    pub levels: Vec<StoryboardLevel>,
+}
+
+impl StoryboardSpec {
+    /// Parse YouTube's official `storyboards.playerStoryboardSpecRenderer.spec` string:
+    /// `base_url|w#h#count#cols#rows#interval_ms#name#sigh|...`
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut parts = spec.split('|');
+        let base_url = parts.next()?.trim().to_string();
+        if !base_url.starts_with("http") {
+            return None;
+        }
+        let mut levels = Vec::new();
+        for (idx, seg) in parts.enumerate() {
+            let fields: Vec<&str> = seg.split('#').collect();
+            if fields.len() < 8 {
+                continue;
+            }
+            let frame_w = fields[0].parse::<u32>().unwrap_or(0);
+            let frame_h = fields[1].parse::<u32>().unwrap_or(0);
+            let frame_count = fields[2].parse::<u32>().unwrap_or(0);
+            let cols = fields[3].parse::<u32>().unwrap_or(0);
+            let rows = fields[4].parse::<u32>().unwrap_or(0);
+            let interval_ms = fields[5].parse::<u64>().unwrap_or(0);
+            let name = fields[6].to_string();
+            let sigh = fields[7].to_string();
+            if frame_w >= 48 && frame_h >= 27 && frame_count > 0 && cols > 0 && rows > 0 && !sigh.is_empty() {
+                levels.push(StoryboardLevel {
+                    base_url: base_url.clone(),
+                    level_idx: idx,
+                    frame_w,
+                    frame_h,
+                    frame_count,
+                    cols,
+                    rows,
+                    interval_ms,
+                    name,
+                    sigh,
+                });
+            }
+        }
+        if levels.is_empty() {
+            None
+        } else {
+            Some(Self { levels })
+        }
+    }
+
+    /// Resolve the sprite sheet URL and exact normalized UV rectangle `[u0, v0, u1, v1]`
+    /// for scrubbing at `secs` seconds into a video of `duration_secs`.
+    pub fn frame_for_secs(&self, secs: f64, duration_secs: f64) -> Option<(String, [f32; 4])> {
+        // Pick the crispest ~160x90 (or highest-res <= 320w) storyboard level
+        let lvl = self
+            .levels
+            .iter()
+            .filter(|l| l.frame_w <= 320)
+            .max_by_key(|l| l.frame_w)
+            .or_else(|| self.levels.last())?;
+
+        let frame_idx = if lvl.interval_ms > 0 {
+            ((secs.max(0.0) * 1000.0) / lvl.interval_ms as f64).floor() as u32
+        } else if duration_secs > 0.1 {
+            ((secs / duration_secs).clamp(0.0, 1.0) * (lvl.frame_count.saturating_sub(1)) as f64)
+                .round() as u32
+        } else {
+            0
+        }
+        .min(lvl.frame_count.saturating_sub(1));
+
+        let per_sheet = (lvl.cols * lvl.rows).max(1);
+        let sheet_idx = frame_idx / per_sheet;
+        let cell = frame_idx % per_sheet;
+        let row = cell / lvl.cols;
+        let col = cell % lvl.cols;
+
+        let n_part = lvl.name.replace("$M", &sheet_idx.to_string());
+        let mut url = lvl
+            .base_url
+            .replace("$L", &lvl.level_idx.to_string())
+            .replace("$N", &n_part);
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!("{sep}sigh={}", lvl.sigh));
+
+        // On the final partial sheet, YouTube still packs `cols` wide, while rows may be fewer
+        let remaining_frames = lvl.frame_count.saturating_sub(sheet_idx * per_sheet);
+        let sheet_rows = remaining_frames.div_ceil(lvl.cols).clamp(1, lvl.rows);
+
+        let u0 = col as f32 / lvl.cols as f32;
+        let u1 = (col + 1) as f32 / lvl.cols as f32;
+        let v0 = row as f32 / sheet_rows as f32;
+        let v1 = (row + 1) as f32 / sheet_rows as f32;
+        Some((url, [u0, v0, u1, v1]))
+    }
+}
+
 /// All playable video streams for a YouTube video, ranked for instant quality/PiP/HDR switching.
 #[derive(Debug, Clone)]
 pub struct VideoStreamBundle {
     pub streams: Vec<ResolvedVideoStream>,
+    pub storyboard: Option<StoryboardSpec>,
 }
 
 impl VideoStreamBundle {
@@ -995,4 +1109,22 @@ pub enum DownloadStatus {
     Downloading { downloaded: u64, total: Option<u64> },
     Completed,
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_youtube_storyboard_spec_and_computes_uv() {
+        let spec = "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L$L/$N.jpg?sqp=-oaymwENSDfyq4qpAwVwAcABBqLzl_8DBgiI77G7Bg==|48#27#100#10#10#0#default#rs$AOn4CLAbc|80#45#107#10#10#2000#M$M#rs$AOn4CLDef|160#90#107#5#5#2000#M$M#rs$AOn4CLGhi";
+        let sb = StoryboardSpec::parse(spec).expect("valid storyboard");
+        assert_eq!(sb.levels.len(), 3);
+        let (url, uv) = sb.frame_for_secs(52.0, 213.0).expect("frame at 52s");
+        // 52s / 2s = frame 26 -> 5x5 sheet 1 (M1), cell 1 -> row 0, col 1
+        assert!(url.contains("storyboard3_L2/M1.jpg"), "unexpected url: {url}");
+        assert!(url.contains("sigh=rs$AOn4CLGhi"), "missing sigh: {url}");
+        assert!((uv[0] - 0.2).abs() < 0.001 && (uv[2] - 0.4).abs() < 0.001);
+        assert!((uv[1] - 0.0).abs() < 0.001 && (uv[3] - 0.2).abs() < 0.001);
+    }
 }
