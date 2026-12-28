@@ -26,8 +26,9 @@ use crate::ui::theme::{
     BG_SEARCH_BTN, BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, GREEN_ACTIVE, GREEN_OK, TEXT_PRIMARY,
 };
 use crate::ui::views::{
-    render_channel, render_downloads, render_home, render_miniplayer, render_playlist_page,
-    render_search, render_settings, render_shorts, render_video_grid_page, render_video_player_box,
+    render_channel, render_downloads, render_explore_page, render_history_page, render_home,
+    render_miniplayer, render_playlist_collection_page, render_playlist_page, render_search,
+    render_settings, render_shorts, render_subscriptions_page, render_video_player_box,
     render_watch, sidebar_item, yt_popup_menu_row, NavPage, PlayerMenuPage, SettingsTab, UiIntent,
     ViewCtx,
 };
@@ -227,6 +228,7 @@ struct YtApp {
     recording_keybind: Option<KeybindAction>,
     window_visible: bool,
     last_surface_size: (u32, u32),
+    last_resized_surface: (u32, u32),
     needs_repaint: bool,
     next_egui_repaint: Option<Instant>,
     last_render: Instant,
@@ -392,6 +394,7 @@ impl YtApp {
             recording_keybind: None,
             window_visible: true,
             last_surface_size: (0, 0),
+            last_resized_surface: (0, 0),
             needs_repaint: true,
             next_egui_repaint: None,
             last_render: Instant::now(),
@@ -568,6 +571,7 @@ impl YtApp {
         self.video_bundle = None;
         self.video_loading = true;
         self.awaiting_video_first_frame = None;
+        self.audio.stop();
         self.video.stop();
 
         // Check offline playback first
@@ -1040,14 +1044,14 @@ impl YtApp {
             }
             self.needs_repaint = true;
         }
-        // Safety fallback: never leave audio paused > 4s if video fails to open or is audio-only
-        if let Some(started_at) = self.awaiting_video_first_frame {
-            if started_at.elapsed() >= Duration::from_secs(4) || !self.video.is_active() {
-                self.awaiting_video_first_frame = None;
-                self.video_loading = false;
-                self.audio.play();
-                self.needs_repaint = true;
-            }
+        // Hard A/V sync gate: NEVER release audio on a timer while video is still actively
+        // decoding frame #1! Only release early if all video backends genuinely failed (!is_active).
+        if self.awaiting_video_first_frame.is_some() && !self.video.is_active() {
+            self.awaiting_video_first_frame = None;
+            self.video_loading = false;
+            self.audio.play();
+            self.show_toast("Video decoder unavailable — playing audio");
+            self.needs_repaint = true;
         }
         if self.pip.is_open() && self.last_pip_hud_sync.elapsed() >= Duration::from_millis(250) {
             self.last_pip_hud_sync = Instant::now();
@@ -1422,7 +1426,8 @@ impl YtApp {
                                 }
                             }
                             if self.active_page == NavPage::Shorts {
-                                let first = self.home_shorts[0].clone();
+                                let mut first = self.home_shorts[0].clone();
+                                first.is_short = true;
                                 self.open_video(first);
                                 self.active_page = NavPage::Shorts;
                             }
@@ -1448,6 +1453,14 @@ impl YtApp {
                     result,
                 } => {
                     if req_id != self.media_req_counter {
+                        continue;
+                    }
+                    // Never start a newly resolved video/Short if the user already navigated to another menu!
+                    if (video.is_short && self.active_page != NavPage::Shorts)
+                        || (!video.is_short && self.active_page != NavPage::Watch)
+                    {
+                        self.video_loading = false;
+                        self.awaiting_video_first_frame = None;
                         continue;
                     }
                     match result {
@@ -1675,11 +1688,26 @@ impl YtApp {
                             self.nav_history.remove(0);
                         }
                     }
-                    // Navigating away from Shorts stops Shorts playback cleanly (exact youtube.com behavior!)
+                    // Navigating away from Shorts (or away from an unstarted loading video) cancels
+                    // any in-flight media resolution & stops playback cleanly so audio NEVER leaks on other menus!
                     if prev_page == NavPage::Shorts && page != NavPage::Shorts {
-                        self.audio.pause();
+                        self.media_req_counter += 1;
+                        self.awaiting_video_first_frame = None;
+                        self.video_loading = false;
+                        self.audio.stop();
+                        self.video.stop();
                         self.shorts_comments_open = false;
                         self.player_menu_open = false;
+                    } else if prev_page != page
+                        && page != NavPage::Watch
+                        && page != NavPage::Shorts
+                        && (self.awaiting_video_first_frame.is_some() || self.video_loading)
+                    {
+                        self.media_req_counter += 1;
+                        self.awaiting_video_first_frame = None;
+                        self.video_loading = false;
+                        self.audio.stop();
+                        self.video.stop();
                     }
                     self.active_page = page;
                     self.watch_drawer_open = false;
@@ -1880,6 +1908,20 @@ impl YtApp {
                     }
                     self.save_settings();
                 }
+                UiIntent::RemoveFromHistory(vid_id) => {
+                    self.settings.watch_history.retain(|x| x.video_id != vid_id);
+                    self.feed_videos.retain(|x| x.video_id != vid_id);
+                    self.save_settings();
+                    self.show_toast("Removed from watch history");
+                }
+                UiIntent::ClearWatchHistory => {
+                    self.settings.watch_history.clear();
+                    if self.active_page == NavPage::History {
+                        self.feed_videos.clear();
+                    }
+                    self.save_settings();
+                    self.show_toast("Watch history cleared");
+                }
                 UiIntent::DownloadVideo(vid) => {
                     let yt = self.yt.clone();
                     let tx = self.async_tx.clone();
@@ -2042,12 +2084,15 @@ impl YtApp {
 
         let is_playing = self.audio.is_playing();
         let pos_secs = self.audio.position_secs();
-        let dur_secs = self.audio.duration_secs().max(
+        let audio_dur = self.audio.duration_secs();
+        let dur_secs = if audio_dur > 0.1 {
+            audio_dur
+        } else {
             self.current_video
                 .as_ref()
                 .and_then(|v| v.duration_secs)
-                .unwrap_or(0) as f64,
-        );
+                .unwrap_or(0) as f64
+        };
         let stats_snap = self.video.active_stats();
         let shorts_slide_progress = match self.shorts_slide_started {
             Some(at) => {
@@ -2423,7 +2468,7 @@ impl YtApp {
                             } else {
                                 vctx.settings.watch_history.clone()
                             };
-                            render_video_grid_page(ui, "Watch history", &hist, vctx.feed_loading && hist.is_empty(), "Videos you watch will appear here.", vctx.images, &mut intents);
+                            render_history_page(ui, &hist, vctx.feed_loading && hist.is_empty(), vctx.images, &mut intents);
                         }
                         NavPage::WatchLater => {
                             let wl: Vec<VideoItem> = if self.yt.is_authenticated() && !vctx.feed_videos.is_empty() {
@@ -2431,13 +2476,47 @@ impl YtApp {
                             } else {
                                 vctx.settings.watch_later.clone()
                             };
-                            render_video_grid_page(ui, "Watch later", &wl, vctx.feed_loading && wl.is_empty(), "Save videos to Watch Later to find them here.", vctx.images, &mut intents);
+                            let owner = vctx
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("You");
+                            render_playlist_collection_page(
+                                ui,
+                                "Watch later",
+                                owner,
+                                &wl,
+                                vctx.feed_loading && wl.is_empty(),
+                                "Save videos to Watch later to find them here.",
+                                true,
+                                vctx.images,
+                                &mut intents,
+                            );
                         }
-                        NavPage::Subscriptions => render_video_grid_page(ui, "Subscriptions", vctx.feed_videos, vctx.feed_loading, "Sign in to see videos from your subscriptions.", vctx.images, &mut intents),
-                        NavPage::Liked => render_video_grid_page(ui, "Liked videos", vctx.feed_videos, vctx.feed_loading, "Sign in to view your liked videos.", vctx.images, &mut intents),
-                        NavPage::Trending => render_video_grid_page(ui, "Trending", vctx.feed_videos, vctx.feed_loading, "Loading trending videos...", vctx.images, &mut intents),
-                        NavPage::Gaming => render_video_grid_page(ui, "Gaming", vctx.feed_videos, vctx.feed_loading, "Loading gaming videos...", vctx.images, &mut intents),
-                        NavPage::Music => render_video_grid_page(ui, "Music", vctx.feed_videos, vctx.feed_loading, "Loading music videos...", vctx.images, &mut intents),
+                        NavPage::Subscriptions => render_subscriptions_page(ui, vctx.feed_videos, vctx.feed_loading, vctx.images, &mut intents),
+                        NavPage::Liked => {
+                            let owner = vctx
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("You");
+                            render_playlist_collection_page(
+                                ui,
+                                "Liked videos",
+                                owner,
+                                vctx.feed_videos,
+                                vctx.feed_loading,
+                                "Sign in to view your liked videos.",
+                                false,
+                                vctx.images,
+                                &mut intents,
+                            );
+                        }
+                        NavPage::Trending => render_explore_page(ui, "Trending", Icon::Trending, vctx.feed_videos, vctx.feed_loading, "Loading trending videos...", vctx.images, &mut intents),
+                        NavPage::Gaming => render_explore_page(ui, "Gaming", Icon::Gaming, vctx.feed_videos, vctx.feed_loading, "Loading gaming videos...", vctx.images, &mut intents),
+                        NavPage::Music => render_explore_page(ui, "Music", Icon::Music, vctx.feed_videos, vctx.feed_loading, "Loading music videos...", vctx.images, &mut intents),
                     }
                 });
 
@@ -2773,7 +2852,10 @@ impl YtApp {
 
         if let Some(ref mut surface) = self.surface {
             if let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
-                let _ = surface.resize(nw, nh);
+                if (size.width, size.height) != self.last_resized_surface {
+                    let _ = surface.resize(nw, nh);
+                    self.last_resized_surface = (size.width, size.height);
+                }
                 if let Ok(mut buf) = surface.buffer_mut() {
                     self.rasterizer.paint(
                         &mut buf,
@@ -3006,6 +3088,17 @@ impl ApplicationHandler for YtApp {
                             }
                             KeyCode::ArrowLeft if self.modifiers.alt_key() => {
                                 if let Some(prev) = self.nav_history.pop() {
+                                    if self.active_page == NavPage::Shorts && prev != NavPage::Shorts {
+                                        self.media_req_counter += 1;
+                                        self.awaiting_video_first_frame = None;
+                                        self.video_loading = false;
+                                        self.audio.stop();
+                                        self.video.stop();
+                                        self.audio.set_looping(false);
+                                        self.shorts_comments_open = false;
+                                    } else if prev == NavPage::Shorts {
+                                        self.audio.set_looping(true);
+                                    }
                                     self.active_page = prev;
                                 }
                             }

@@ -67,7 +67,9 @@ enum VideoCmd {
         plan: ActiveDecodePlan,
         start_pos_ms: u64,
     },
-    Stop,
+    Stop {
+        generation: u64,
+    },
     Shutdown,
 }
 
@@ -229,14 +231,14 @@ impl VideoEngine {
     }
 
     pub fn stop(&mut self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let stop_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancel_current.lock().store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
         *self.latest_frame.lock() = None;
         *self.active_stats.lock() = None;
         self.texture = None;
         self.uploaded_seq = 0;
-        let _ = self.cmd_tx.send(VideoCmd::Stop);
+        let _ = self.cmd_tx.send(VideoCmd::Stop { generation: stop_gen });
     }
 
     pub fn is_active(&self) -> bool {
@@ -263,7 +265,7 @@ impl VideoEngine {
         };
         if let Some(frame) = pending {
             self.uploaded_seq = frame.frame_seq;
-            let img = (*frame.image).clone();
+            let img = egui::ImageData::Color(Arc::clone(&frame.image));
             if let Some(ref mut tex) = self.texture {
                 tex.set(img, TextureOptions::LINEAR);
             } else {
@@ -399,6 +401,7 @@ fn video_worker_loop(
     active_flag: Arc<AtomicBool>,
 ) {
     let mut active: Option<ActiveBackend> = None;
+    let mut last_online: Option<(u64, Vec<ResolvedVideoStream>, ActiveDecodePlan)> = None;
     let mut last_seek_at = Instant::now() - Duration::from_secs(5);
 
     #[cfg(windows)]
@@ -424,11 +427,15 @@ fn video_worker_loop(
         if let Some(cmd) = cmd_opt {
             match cmd {
                 VideoCmd::Shutdown => break,
-                VideoCmd::Stop => {
+                VideoCmd::Stop { generation: stop_gen } => {
                     // Drops D3D11 + Media Foundation -> 0 MB VRAM immediately!
                     active = None;
+                    last_online = None;
                     *active_stats.lock() = None;
-                    active_flag.store(false, Ordering::SeqCst);
+                    // Only clear active_flag if no newer StartOnline/StartLocal has superseded this Stop!
+                    if stop_gen == generation.load(Ordering::SeqCst) {
+                        active_flag.store(false, Ordering::SeqCst);
+                    }
                     continue;
                 }
                 VideoCmd::StartOnline {
@@ -441,6 +448,7 @@ fn video_worker_loop(
                         continue;
                     }
                     active = None;
+                    last_online = Some((gen, candidates.clone(), plan.clone()));
                     let cancel = Arc::clone(&cancel_current.lock());
                     #[cfg(windows)]
                     let gp = read_gpu_params();
@@ -467,8 +475,10 @@ fn video_worker_loop(
                         }
                         Err(e) => {
                             log::warn!("Video open failed: {e}");
-                            *active_stats.lock() = None;
-                            active_flag.store(false, Ordering::SeqCst);
+                            if gen == generation.load(Ordering::SeqCst) {
+                                *active_stats.lock() = None;
+                                active_flag.store(false, Ordering::SeqCst);
+                            }
                         }
                     }
                     continue;
@@ -532,7 +542,9 @@ fn video_worker_loop(
                             }
                             Err(e) => {
                                 log::warn!("Local video open failed: {e}");
-                                active_flag.store(false, Ordering::SeqCst);
+                                if gen == generation.load(Ordering::SeqCst) {
+                                    active_flag.store(false, Ordering::SeqCst);
+                                }
                             }
                         }
                     }
@@ -570,18 +582,64 @@ fn video_worker_loop(
         let forward_jump = cur_audio_ms > backend.last_pts_ms() + 1_400;
         if looped_wrap || ((backward_seek || forward_jump) && last_seek_at.elapsed() >= Duration::from_millis(350)) {
             last_seek_at = Instant::now();
-            if seek_backend(backend, cur_audio_ms) && looped_wrap {
-                publish_initial(
-                    backend,
-                    &latest_frame,
-                    &active_stats,
-                    &target_w,
-                    &target_h,
-                    &upscale_mode_u8,
-                    &vsr_strength,
-                    &cas_sharpness_bits,
-                    &hdr_mode_u8,
-                );
+            let seeked = seek_backend(backend, cur_audio_ms);
+            if looped_wrap {
+                if seeked {
+                    publish_initial(
+                        backend,
+                        &latest_frame,
+                        &active_stats,
+                        &target_w,
+                        &target_h,
+                        &upscale_mode_u8,
+                        &vsr_strength,
+                        &cas_sharpness_bits,
+                        &hdr_mode_u8,
+                    );
+                }
+                // Fallback for streams whose GPU/CPU demuxer cannot seek(0) after EOS:
+                // reopen cleanly at 0ms in-place so Shorts video ALWAYS loops seamlessly!
+                let still_eof = match backend {
+                    #[cfg(windows)]
+                    ActiveBackend::Gpu { decoder, .. } => decoder.eof,
+                    ActiveBackend::Cpu(v) => v.eof,
+                };
+                if !seeked || still_eof {
+                    if let Some((gen, ref cands, ref plan)) = last_online {
+                        if gen == generation.load(Ordering::SeqCst) {
+                            let cancel = Arc::clone(&cancel_current.lock());
+                            #[cfg(windows)]
+                            let gp = read_gpu_params();
+                            #[cfg(not(windows))]
+                            let gp = ();
+                            if let Ok((mut fresh, stats)) = open_best_online_backend(
+                                gen,
+                                cands,
+                                plan,
+                                &http,
+                                &rt,
+                                cancel,
+                                0,
+                                gp,
+                                &generation,
+                            ) {
+                                *active_stats.lock() = Some(stats);
+                                publish_initial(
+                                    &mut fresh,
+                                    &latest_frame,
+                                    &active_stats,
+                                    &target_w,
+                                    &target_h,
+                                    &upscale_mode_u8,
+                                    &vsr_strength,
+                                    &cas_sharpness_bits,
+                                    &hdr_mode_u8,
+                                );
+                                *backend = fresh;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -707,9 +765,19 @@ fn open_best_online_backend(
 
     #[cfg(windows)]
     if !plan.use_cpu_only {
+        static AV1_MF_FAILED: AtomicBool = AtomicBool::new(false);
+        static VP9_MF_FAILED: AtomicBool = AtomicBool::new(false);
+        let mut skip_av1 = AV1_MF_FAILED.load(Ordering::Relaxed);
+        let mut skip_vp9 = VP9_MF_FAILED.load(Ordering::Relaxed);
+
         for stream in candidates {
             if generation != gen_atomic.load(Ordering::SeqCst) {
                 return Err("Cancelled".to_string());
+            }
+            match stream.codec {
+                VideoCodec::Av1 if skip_av1 => continue,
+                VideoCodec::Vp9 if skip_vp9 => continue,
+                _ => {}
             }
             match crate::video_gpu::MfGpuDecoder::open_stream(
                 stream,
@@ -761,6 +829,19 @@ fn open_best_online_backend(
                     Err(e) => last_err = format!("GPU {} {}p read: {e}", stream.codec.label(), stream.height),
                 },
                 Err(e) => {
+                    if e.contains("MFCreateSourceReaderFromByteStream") || e.contains("SetCurrentMediaType") {
+                        match stream.codec {
+                            VideoCodec::Av1 => {
+                                skip_av1 = true;
+                                AV1_MF_FAILED.store(true, Ordering::Relaxed);
+                            }
+                            VideoCodec::Vp9 => {
+                                skip_vp9 = true;
+                                VP9_MF_FAILED.store(true, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
                     last_err = format!("GPU {} {}p open: {e}", stream.codec.label(), stream.height);
                 }
             }

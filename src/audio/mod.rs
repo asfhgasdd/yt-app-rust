@@ -312,6 +312,7 @@ impl Drop for AudioEngine {
 struct ActiveDecoder {
     generation: u64,
     is_http_stream: bool,
+    spec: AudioSourceSpec,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -321,6 +322,7 @@ struct ActiveDecoder {
     consecutive_errors: u32,
     eof_reached: bool,
     eof_notified: bool,
+    eof_duration_calibrated: bool,
 }
 
 fn build_codec_registry() -> CodecRegistry {
@@ -587,6 +589,8 @@ fn audio_worker_loop(
                     close_cpal_stream(&mut stream);
                     shared.ring.lock().clear();
                     shared.position_ms.store(0, Ordering::Relaxed);
+                    shared.base_time_ms.store(0, Ordering::Relaxed);
+                    shared.played_frames.store(0, Ordering::Relaxed);
                     shared.duration_ms.store(0, Ordering::Relaxed);
                     continue;
                 }
@@ -647,6 +651,7 @@ fn audio_worker_loop(
                                 dec.decoder.reset();
                                 dec.eof_reached = false;
                                 dec.eof_notified = false;
+                                dec.eof_duration_calibrated = false;
                                 dec.consecutive_errors = 0;
                                 shared.has_active_decoder.store(true, Ordering::SeqCst);
                                 shared.ring.lock().clear();
@@ -769,6 +774,10 @@ fn audio_worker_loop(
                                 start_fresh_stream(&mut stream, &shared, false);
                                 last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
                                 last_cb_at = Instant::now();
+                            } else {
+                                // Pre-decode initial ~120ms while waiting for video frame #1 so
+                                // A/V startup is instantaneous and locked to the exact millisecond!
+                                prebuffer_initial_audio(&mut dec, &shared);
                             }
 
                             active = Some(dec);
@@ -832,12 +841,25 @@ fn audio_worker_loop(
 
             if dec.eof_reached {
                 let remaining = shared.ring.lock().len();
+                // Calibrate exact duration as soon as decoder hits EOF (typically ~2.5s before end)
+                // so the Shorts/Watch progress bar glides cleanly all the way to 100% right at the end!
+                if !dec.eof_duration_calibrated && out_rate > 0 && out_channels > 0 {
+                    dec.eof_duration_calibrated = true;
+                    let rem_frames = (remaining / out_channels) as u64;
+                    let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)).clamp(0.25, 2.0);
+                    let rem_ms = ((rem_frames as f64 * 1000.0 * speed as f64) / out_rate as f64) as u64;
+                    let exact_total_ms = shared.position_ms.load(Ordering::Relaxed).saturating_add(rem_ms);
+                    if exact_total_ms > 500 {
+                        shared.duration_ms.store(exact_total_ms, Ordering::Relaxed);
+                    }
+                }
                 if shared.looping.load(Ordering::Relaxed) {
-                    // Gapless Short auto-loop: once the ring buffer is down to ~45ms
-                    // (still plenty of audio buffered so ZERO silence/pause/reopen!),
+                    // Gapless Short auto-loop: once the ring buffer is down to ~20ms
+                    // (still ~2 WASAPI callbacks buffered so ZERO silence/pause/reopen, while
+                    // allowing the progress bar to reach 100% right at the end!),
                     // seek directly back to 0:00 and keep streaming seamlessly on the
                     // SAME open WASAPI stream!
-                    let loop_threshold = (out_rate as usize * out_channels * 45) / 1000;
+                    let loop_threshold = (out_rate as usize * out_channels * 20) / 1000;
                     if remaining <= loop_threshold {
                         let seek_ok = dec
                             .format
@@ -858,11 +880,31 @@ fn audio_worker_loop(
                                 )
                             })
                             .is_ok();
-                        if seek_ok {
-                            dec.decoder.reset();
-                            dec.eof_reached = false;
-                            dec.eof_notified = false;
-                            dec.consecutive_errors = 0;
+                        let mut reopened = false;
+                        if !seek_ok {
+                            // WebM/Opus streams without leading Cues often cannot seek(0) in-place;
+                            // transparently reopen the demuxer/decoder on the SAME open WASAPI stream!
+                            let cancel = Arc::clone(&shared.cancel_current.lock());
+                            if let Ok((fresh, _, _)) = open_decoder(
+                                dec.generation,
+                                &dec.spec,
+                                &codecs,
+                                &http,
+                                &rt,
+                                cancel,
+                            ) {
+                                *dec = fresh;
+                                reopened = true;
+                            }
+                        }
+                        if seek_ok || reopened {
+                            if seek_ok {
+                                dec.decoder.reset();
+                                dec.eof_reached = false;
+                                dec.eof_notified = false;
+                                dec.eof_duration_calibrated = false;
+                                dec.consecutive_errors = 0;
+                            }
                             shared.base_time_ms.store(0, Ordering::Relaxed);
                             shared.played_frames.store(0, Ordering::Relaxed);
                             shared.position_ms.store(0, Ordering::SeqCst);
@@ -1118,11 +1160,14 @@ fn open_decoder(
         .map(|c| c.count())
         .unwrap_or(2);
 
-    let duration_ms = track
+    let track_dur_ms = track
         .duration
         .and_then(|dur| track.time_base.and_then(|tb| tb.calc_duration(dur)))
         .map(|t| t.as_millis().max(0) as u64)
-        .or(hint_dur_ms)
+        .filter(|&ms| ms > 0);
+    let duration_ms = hint_dur_ms
+        .filter(|&ms| ms > 0)
+        .or(track_dur_ms)
         .unwrap_or(0);
 
     let decoder = codecs
@@ -1134,6 +1179,7 @@ fn open_decoder(
         ActiveDecoder {
             generation,
             is_http_stream,
+            spec: spec.clone(),
             format,
             decoder,
             track_id,
@@ -1143,6 +1189,7 @@ fn open_decoder(
             consecutive_errors: 0,
             eof_reached: false,
             eof_notified: false,
+            eof_duration_calibrated: false,
         },
         duration_ms,
         loudness_db,

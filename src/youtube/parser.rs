@@ -793,8 +793,12 @@ pub fn parse_watch_page(video_id: &str, fallback: Option<&VideoItem>, root: &Val
         }
     }
 
-    // Parse chapters directly from description timestamps (`0:00 Intro`, `1:24 Gameplay`, ...)
-    let chapters = parse_chapters_from_description(&full_description);
+    // Parse official structured YouTube chapters (manual + auto-generated) from Innertube `/next`,
+    // falling back to description timestamps (`0:00 Intro`, `1:24 Gameplay`, ...).
+    let mut chapters = parse_chapters_from_next_json(root);
+    if chapters.is_empty() {
+        chapters = parse_chapters_from_description(&full_description);
+    }
 
     // Secondary column: Recommended / Up Next videos + filter chips
     let mut related_videos = Vec::new();
@@ -924,17 +928,109 @@ fn find_is_liked(node: &Value) -> Option<bool> {
     }
 }
 
+pub fn parse_chapters_from_next_json(root: &Value) -> Vec<VideoChapter> {
+    let mut chapters = Vec::new();
+
+    // 1. Official player bar chapter markers (`multiMarkersPlayerBarRenderer.markersMap[*].value.chapters`)
+    if let Some(markers_map) = root
+        .pointer("/playerOverlays/playerOverlayRenderer/decoratedPlayerBarRenderer/decoratedPlayerBarRenderer/playerBar/multiMarkersPlayerBarRenderer/markersMap")
+        .and_then(|v| v.as_array())
+    {
+        for entry in markers_map {
+            if let Some(arr) = entry.pointer("/value/chapters").and_then(|v| v.as_array()) {
+                for ch in arr {
+                    let Some(r) = ch.get("chapterRenderer") else {
+                        continue;
+                    };
+                    let title = r.get("title").and_then(text_of).unwrap_or_default();
+                    let start_ms = r.get("timeRangeStartMillis").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    });
+                    if let Some(ms) = start_ms {
+                        if !title.trim().is_empty() {
+                            let secs = ms / 1000;
+                            chapters.push(VideoChapter {
+                                title: title.trim().to_string(),
+                                start_secs: ms as f64 / 1000.0,
+                                time_text: crate::model::format_duration(secs),
+                            });
+                        }
+                    }
+                }
+                if !chapters.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Engagement panel chapter list (`macroMarkersListRenderer.contents[*].macroMarkersListItemRenderer`)
+    if chapters.is_empty() {
+        if let Some(panels) = root.get("engagementPanels").and_then(|v| v.as_array()) {
+            for panel in panels {
+                let items = panel
+                    .pointer("/engagementPanelSectionListRenderer/content/macroMarkersListRenderer/contents")
+                    .and_then(|v| v.as_array());
+                if let Some(arr) = items {
+                    for item in arr {
+                        let Some(r) = item.get("macroMarkersListItemRenderer") else {
+                            continue;
+                        };
+                        let title = r.get("title").and_then(text_of).unwrap_or_default();
+                        let time_text = r
+                            .get("timeDescription")
+                            .and_then(text_of)
+                            .unwrap_or_default();
+                        let start_secs = r
+                            .pointer("/onTap/watchEndpoint/startTimeSeconds")
+                            .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|n| n as f64)))
+                            .or_else(|| parse_duration_text(&time_text).map(|s| s as f64));
+                        if let Some(secs) = start_secs {
+                            if !title.trim().is_empty() {
+                                let tt = if time_text.is_empty() {
+                                    crate::model::format_duration(secs.round() as u64)
+                                } else {
+                                    time_text
+                                };
+                                chapters.push(VideoChapter {
+                                    title: title.trim().to_string(),
+                                    start_secs: secs,
+                                    time_text: tt,
+                                });
+                            }
+                        }
+                    }
+                    if !chapters.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    chapters.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    chapters.dedup_by(|a, b| (a.start_secs - b.start_secs).abs() < 0.5);
+    if chapters.len() < 2 {
+        chapters.clear();
+    }
+    chapters
+}
+
 pub fn parse_chapters_from_description(desc: &str) -> Vec<VideoChapter> {
     let mut chapters = Vec::new();
     for line in desc.lines() {
-        let trimmed = line.trim();
+        let trimmed = line
+            .trim()
+            .trim_start_matches(|c: char| c == '-' || c == '•' || c == '*' || c == '▸' || c == '►')
+            .trim();
         let Some(first_tok) = trimmed.split_whitespace().next() else {
             continue;
         };
         let cleaned = first_tok.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')');
         if let Some(secs) = parse_duration_text(cleaned) {
             let rest = trimmed[first_tok.len()..]
-                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '|' || c == ':')
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|' || c == ':')
                 .trim();
             if !rest.is_empty() {
                 chapters.push(VideoChapter {
@@ -945,6 +1041,8 @@ pub fn parse_chapters_from_description(desc: &str) -> Vec<VideoChapter> {
             }
         }
     }
+    chapters.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    chapters.dedup_by(|a, b| (a.start_secs - b.start_secs).abs() < 0.5);
     if chapters.len() < 2 {
         chapters.clear();
     }
@@ -1833,5 +1931,44 @@ mod home_feed_filter_tests {
         assert_eq!(ids, vec!["recVid00001", "recVid00002"]);
         assert_eq!(feed.shorts.len(), 1);
         assert_eq!(feed.shorts[0].video_id, "shortVid001");
+    }
+
+    #[test]
+    fn parses_structured_and_description_chapters() {
+        let root = serde_json::json!({
+            "playerOverlays": {
+                "playerOverlayRenderer": {
+                    "decoratedPlayerBarRenderer": {
+                        "decoratedPlayerBarRenderer": {
+                            "playerBar": {
+                                "multiMarkersPlayerBarRenderer": {
+                                    "markersMap": [{
+                                        "key": "DESCRIPTION_CHAPTERS",
+                                        "value": {
+                                            "chapters": [
+                                                { "chapterRenderer": { "title": { "simpleText": "Intro" }, "timeRangeStartMillis": 0 } },
+                                                { "chapterRenderer": { "title": { "simpleText": "Main Build" }, "timeRangeStartMillis": 84000 } },
+                                                { "chapterRenderer": { "title": { "simpleText": "Benchmarks" }, "timeRangeStartMillis": 312000 } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let ch = parse_chapters_from_next_json(&root);
+        assert_eq!(ch.len(), 3);
+        assert_eq!(ch[0].title, "Intro");
+        assert_eq!(ch[1].title, "Main Build");
+        assert_eq!(ch[1].start_secs as u64, 84);
+        assert_eq!(ch[2].time_text, "5:12");
+
+        let desc_ch = parse_chapters_from_description("- (0:00) Opening\n• [2:15] Deep Dive\n");
+        assert_eq!(desc_ch.len(), 2);
+        assert_eq!(desc_ch[0].title, "Opening");
+        assert_eq!(desc_ch[1].start_secs as u64, 135);
     }
 }
