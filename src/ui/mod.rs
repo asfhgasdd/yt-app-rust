@@ -62,6 +62,9 @@ enum AsyncMsg {
         page: NavPage,
         result: Result<HomeFeed, String>,
     },
+    HistoryLoaded {
+        result: Result<(HomeFeed, std::collections::HashMap<String, String>), String>,
+    },
     SubscriptionsListLoaded(Vec<SubscriptionChannel>),
     SearchLoaded(Result<SearchResults, String>),
     SearchMoreLoaded(Result<SearchResults, String>),
@@ -220,6 +223,7 @@ struct YtApp {
 
     feed_loading: bool,
     feed_videos: Vec<VideoItem>,
+    history_remove_tokens: std::collections::HashMap<String, String>,
     subscriptions_list: Vec<SubscriptionChannel>,
     shorts_loading: bool,
     shorts_loading_more: bool,
@@ -408,6 +412,7 @@ impl YtApp {
             selected_home_chip: None,
             feed_loading: false,
             feed_videos: Vec::new(),
+            history_remove_tokens: std::collections::HashMap::new(),
             subscriptions_list: Vec::new(),
             shorts_loading: false,
             shorts_loading_more: false,
@@ -639,15 +644,11 @@ impl YtApp {
 
     fn open_video(&mut self, video: VideoItem) {
         let vid_id = video.video_id.clone();
-        // Record in Watch History (unless user paused watch history on the History page!)
-        let history_paused = self
-            .egui_ctx
-            .data(|d| d.get_temp::<bool>(egui::Id::new("yt_history_paused")))
-            .unwrap_or(false);
-        if !history_paused {
+        // Record in Watch History (unless user paused watch history!)
+        if !self.settings.watch_history_paused {
             self.settings.watch_history.retain(|v| v.video_id != vid_id);
             self.settings.watch_history.insert(0, video.clone());
-            self.settings.watch_history.truncate(100);
+            self.settings.watch_history.truncate(200);
             self.save_settings();
         }
 
@@ -733,6 +734,15 @@ impl YtApp {
                 !has_video_stream,
             );
             self.current_generation = gen;
+            if !self.settings.watch_history_paused {
+                if let Some(track_url) = vbundle.playback_tracking_url.clone() {
+                    let yt_tr = self.yt.clone();
+                    let vid_tr = video.video_id.clone();
+                    self.rt.spawn(async move {
+                        yt_tr.report_watch_history_playback(&track_url, &vid_tr).await;
+                    });
+                }
+            }
             self.video_bundle = Some(vbundle);
             if has_video_stream {
                 self.awaiting_video_first_frame = Some(Instant::now());
@@ -1505,6 +1515,15 @@ impl YtApp {
                         }
                     }
                 }
+                AsyncMsg::HistoryLoaded { result } => {
+                    self.feed_loading = false;
+                    if self.active_page == NavPage::History {
+                        if let Ok((feed, tokens)) = result {
+                            self.feed_videos = feed.videos;
+                            self.history_remove_tokens = tokens;
+                        }
+                    }
+                }
                 AsyncMsg::SubscriptionsListLoaded(list) => {
                     self.subscriptions_list = list;
                 }
@@ -1725,7 +1744,17 @@ impl YtApp {
                             if let Some(sec) = resume_secs {
                                 self.audio.seek_secs(sec);
                             }
-                            self.video_bundle = Some(vbundle);
+                            self.video_bundle = Some(vbundle.clone());
+                            // Sync playback to user's real YouTube account Watch History unless paused!
+                            if !self.settings.watch_history_paused {
+                                if let Some(track_url) = vbundle.playback_tracking_url.clone() {
+                                    let yt_tr = self.yt.clone();
+                                    let vid_tr = video.video_id.clone();
+                                    self.rt.spawn(async move {
+                                        yt_tr.report_watch_history_playback(&track_url, &vid_tr).await;
+                                    });
+                                }
+                            }
                             if has_video_stream {
                                 self.awaiting_video_first_frame = Some(Instant::now());
                                 self.start_video_from_current_bundle();
@@ -2203,7 +2232,14 @@ impl YtApp {
                         NavPage::Home if self.home_videos.is_empty() => self.load_home(),
                         NavPage::Subscriptions => self.load_browse_page(page, "FEsubscriptions"),
                         NavPage::History if self.yt.is_authenticated() => {
-                            self.load_browse_page(page, "FEhistory");
+                            self.feed_loading = true;
+                            self.feed_videos.clear();
+                            let yt = self.yt.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let result = yt.get_history_with_tokens().await;
+                                let _ = tx.send(AsyncMsg::HistoryLoaded { result });
+                            });
                         }
                         NavPage::WatchLater if self.yt.is_authenticated() => {
                             self.load_browse_page(page, "VLWL");
@@ -2416,6 +2452,12 @@ impl YtApp {
                 UiIntent::RemoveFromHistory(vid_id) => {
                     self.settings.watch_history.retain(|x| x.video_id != vid_id);
                     self.feed_videos.retain(|x| x.video_id != vid_id);
+                    if let Some(tok) = self.history_remove_tokens.remove(&vid_id) {
+                        let yt = self.yt.clone();
+                        self.rt.spawn(async move {
+                            let _ = yt.send_feedback_token(&tok).await;
+                        });
+                    }
                     self.save_settings();
                     self.show_toast("Removed from watch history");
                 }
@@ -2426,6 +2468,15 @@ impl YtApp {
                     }
                     self.save_settings();
                     self.show_toast("Watch history cleared");
+                }
+                UiIntent::ToggleWatchHistoryPaused => {
+                    self.settings.watch_history_paused = !self.settings.watch_history_paused;
+                    self.save_settings();
+                    self.show_toast(if self.settings.watch_history_paused {
+                        "Watch history paused"
+                    } else {
+                        "Watch history resumed"
+                    });
                 }
                 UiIntent::DownloadVideo(vid) => {
                     let yt = self.yt.clone();
@@ -3232,12 +3283,25 @@ impl YtApp {
                         NavPage::Downloads => render_downloads(ui, &mut vctx, &mut intents),
                         NavPage::Settings => render_settings(ui, &mut vctx, &mut intents),
                         NavPage::History => {
-                            let hist: Vec<VideoItem> = if self.yt.is_authenticated() && !vctx.feed_videos.is_empty() {
-                                vctx.feed_videos.to_vec()
-                            } else {
-                                vctx.settings.watch_history.clone()
-                            };
-                            render_history_page(ui, &hist, vctx.feed_loading && hist.is_empty(), vctx.images, &mut intents);
+                            // Merge local recently-watched videos at the top of YouTube's FEhistory
+                            // (deduplicated by video_id) so videos just watched in yt-rust appear
+                            // immediately alongside full synced YouTube account Watch History!
+                            let mut hist: Vec<VideoItem> = vctx.settings.watch_history.clone();
+                            if self.yt.is_authenticated() {
+                                for item in vctx.feed_videos {
+                                    if !hist.iter().any(|h| h.video_id == item.video_id) {
+                                        hist.push(item.clone());
+                                    }
+                                }
+                            }
+                            render_history_page(
+                                ui,
+                                &hist,
+                                vctx.feed_loading && hist.is_empty(),
+                                vctx.settings.watch_history_paused,
+                                vctx.images,
+                                &mut intents,
+                            );
                         }
                         NavPage::WatchLater => {
                             let wl: Vec<VideoItem> = if self.yt.is_authenticated() && !vctx.feed_videos.is_empty() {

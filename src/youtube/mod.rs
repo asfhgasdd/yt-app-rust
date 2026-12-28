@@ -549,7 +549,10 @@ impl YouTubeClient {
             .await
         {
             let mut feed = parser::parse_home_feed(&val);
-            feed.videos.retain(|v| !v.is_short);
+            // Keep Shorts in Watch History (`FEhistory`) so watched Shorts appear 1:1 with youtube.com/feed/history!
+            if browse_id != "FEhistory" {
+                feed.videos.retain(|v| !v.is_short);
+            }
             if !feed.videos.is_empty() {
                 return Ok(feed);
             }
@@ -578,6 +581,62 @@ impl YouTubeClient {
             shorts: Vec::new(),
             continuation: None,
         })
+    }
+
+    /// Report playback to YouTube's official `playbackTracking.videostatsPlaybackUrl` so videos
+    /// watched in `yt-rust` sync to your real YouTube account Watch History across all devices!
+    pub async fn report_watch_history_playback(&self, base_url: &str, video_id: &str) {
+        let Some(auth) = self.state.read().auth.clone() else {
+            return;
+        };
+        let cpn: String = (0..16)
+            .map(|i| {
+                const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+                let idx = (video_id.bytes().nth(i % video_id.len().max(1)).unwrap_or(0) as usize
+                    + i * 17)
+                    % ALPH.len();
+                ALPH[idx] as char
+            })
+            .collect();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}cpn={cpn}&ver=2&c=WEB&el=detailpage&docid={video_id}&st=0&et=5");
+        let _ = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, DESKTOP_UA)
+            .header(COOKIE, &auth.cookie_header)
+            .header(ORIGIN, YT_ORIGIN)
+            .header(REFERER, format!("https://www.youtube.com/watch?v={video_id}"))
+            .header(AUTHORIZATION, auth.authorization_header())
+            .header("X-Goog-AuthUser", auth.auth_user_index.to_string())
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await;
+    }
+
+    /// Fetch authenticated Watch History (`FEhistory`) along with per-video `feedbackToken`s
+    /// so removing an item deletes it from your real YouTube account Watch History too!
+    pub async fn get_history_with_tokens(
+        &self,
+    ) -> Result<(HomeFeed, std::collections::HashMap<String, String>), String> {
+        let val = self
+            .post_innertube("browse", json!({ "browseId": "FEhistory" }))
+            .await?;
+        let feed = parser::parse_home_feed(&val);
+        let mut tokens = std::collections::HashMap::new();
+        collect_history_remove_tokens(&val, &mut tokens);
+        Ok((feed, tokens))
+    }
+
+    /// Send an Innertube `feedback` token (e.g., permanently remove a video from YouTube Watch History).
+    pub async fn send_feedback_token(&self, token: &str) -> Result<(), String> {
+        if !self.is_authenticated() {
+            return Ok(());
+        }
+        let _ = self
+            .post_innertube("feedback", json!({ "feedbackTokens": [token] }))
+            .await?;
+        Ok(())
     }
 
     /// Search using explicit raw YouTube Innertube `params` (e.g., upload-date sort `CAI%3D`).
@@ -1296,7 +1355,41 @@ fn collect_all_video_formats(root: &Value, user_agent: &str) -> Result<VideoStre
         .pointer("/storyboards/playerStoryboardSpecRenderer/spec")
         .and_then(|v| v.as_str())
         .and_then(crate::model::StoryboardSpec::parse);
-    Ok(VideoStreamBundle { streams, storyboard })
+    let playback_tracking_url = root
+        .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Ok(VideoStreamBundle {
+        streams,
+        storyboard,
+        playback_tracking_url,
+    })
+}
+
+fn collect_history_remove_tokens(
+    node: &Value,
+    out: &mut std::collections::HashMap<String, String>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    if let Some(tok) = parser::find_string_field(vr, "feedbackToken") {
+                        out.entry(vid.to_string()).or_insert(tok);
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_history_remove_tokens(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_history_remove_tokens(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pick_best_audio_format(

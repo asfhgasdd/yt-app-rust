@@ -191,6 +191,7 @@ pub struct AppSettings {
     pub auth_user_index: u8,
     pub recent_searches: Vec<String>,
     pub watch_history: Vec<VideoItem>,
+    pub watch_history_paused: bool,
     pub watch_later: Vec<VideoItem>,
 }
 
@@ -230,6 +231,7 @@ impl Default for AppSettings {
             auth_user_index: 0,
             recent_searches: Vec::new(),
             watch_history: Vec::new(),
+            watch_history_paused: false,
             watch_later: Vec::new(),
         }
     }

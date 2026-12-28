@@ -120,6 +120,7 @@ pub enum UiIntent {
     ToggleWatchLater(VideoItem),
     RemoveFromHistory(String),
     ClearWatchHistory,
+    ToggleWatchHistoryPaused,
     DownloadVideo(VideoItem),
     DeleteDownload(String),
     CopyText { text: String, toast: String },
@@ -5149,13 +5150,12 @@ pub fn render_history_page(
     ui: &mut Ui,
     items: &[VideoItem],
     loading: bool,
+    paused: bool,
     images: &mut ImageCache,
     intents: &mut Vec<UiIntent>,
 ) {
     let q_id = egui::Id::new("yt_history_search_q");
-    let pause_id = egui::Id::new("yt_history_paused");
     let mut query: String = ui.ctx().data(|d| d.get_temp(q_id)).unwrap_or_default();
-    let mut paused: bool = ui.ctx().data(|d| d.get_temp(pause_id)).unwrap_or(false);
 
     let total_w = (ui.available_width() - 14.0).max(600.0);
     let side_w = if total_w >= 920.0 { 300.0 } else { 0.0 };
@@ -5346,7 +5346,7 @@ pub fn render_history_page(
                         .corner_radius(CornerRadius::same(18))
                         .min_size(vec2(side_w - 20.0, 38.0));
                     if ui.add(pause_btn).clicked() {
-                        paused = !paused;
+                        intents.push(UiIntent::ToggleWatchHistoryPaused);
                     }
                 },
             );
@@ -5355,7 +5355,6 @@ pub fn render_history_page(
 
     ui.ctx().data_mut(|d| {
         d.insert_temp(q_id, query);
-        d.insert_temp(pause_id, paused);
     });
 }
 
@@ -6660,7 +6659,7 @@ mod headless_visual_audit {
                                 NavPage::Channel => render_channel(ui, &mut vctx, &mut intents),
                                 NavPage::Playlist => render_playlist_page(ui, &mut vctx, &mut intents),
                                 NavPage::Settings => render_settings(ui, &mut vctx, &mut intents),
-                                NavPage::History => render_history_page(ui, &home.videos[..home.videos.len().min(12)], false, vctx.images, &mut intents),
+                                NavPage::History => render_history_page(ui, &home.videos[..home.videos.len().min(12)], false, false, vctx.images, &mut intents),
                                 NavPage::WatchLater => render_playlist_collection_page(ui, "Watch later", "Doruk", &home.videos[..home.videos.len().min(12)], false, "Empty", true, vctx.images, &mut intents),
                                 NavPage::Subscriptions => render_subscriptions_page(ui, &home.videos[..home.videos.len().min(12)], false, vctx.images, &mut intents),
                                 NavPage::Trending => render_explore_page(ui, "Trending", Icon::Trending, &home.videos[..home.videos.len().min(12)], false, "Empty", vctx.images, &mut intents),

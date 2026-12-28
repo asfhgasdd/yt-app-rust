@@ -930,6 +930,7 @@ impl StoryboardSpec {
 pub struct VideoStreamBundle {
     pub streams: Vec<ResolvedVideoStream>,
     pub storyboard: Option<StoryboardSpec>,
+    pub playback_tracking_url: Option<String>,
 }
 
 impl VideoStreamBundle {
