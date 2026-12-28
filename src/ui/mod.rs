@@ -92,6 +92,10 @@ enum AsyncMsg {
         resume_secs: Option<f64>,
         result: Result<(ResolvedStream, VideoStreamBundle), String>,
     },
+    MediaPrefetched {
+        video_id: String,
+        result: Result<(ResolvedStream, VideoStreamBundle), String>,
+    },
     DownloadResolved {
         video: VideoItem,
         result: Result<(ResolvedStream, VideoStreamBundle), String>,
@@ -152,6 +156,7 @@ struct YtApp {
     last_pip_hud_sync: Instant,
     fullscreen: bool,
     fullscreen_was_max: bool,
+    hold_2x_active: bool,
 
     // Navigation & UI state
     active_page: NavPage,
@@ -206,6 +211,7 @@ struct YtApp {
     watch_loading: bool,
     watch_data: Option<WatchPageData>,
     watch_cache: std::collections::HashMap<String, WatchPageData>,
+    media_cache: std::collections::HashMap<String, (ResolvedStream, VideoStreamBundle, Instant)>,
     selected_related_chip: Option<String>,
 
     channel_loading: bool,
@@ -330,6 +336,7 @@ impl YtApp {
             last_pip_hud_sync: Instant::now(),
             fullscreen: false,
             fullscreen_was_max: false,
+            hold_2x_active: false,
             active_page: NavPage::Home,
             nav_history: Vec::new(),
             sidebar_collapsed: false,
@@ -377,6 +384,7 @@ impl YtApp {
             watch_loading: false,
             watch_data: None,
             watch_cache: std::collections::HashMap::new(),
+            media_cache: std::collections::HashMap::new(),
             selected_related_chip: None,
             channel_loading: false,
             channel_info: None,
@@ -560,6 +568,10 @@ impl YtApp {
         }
 
         self.current_video = Some(video.clone());
+        if self.hold_2x_active {
+            self.hold_2x_active = false;
+            self.audio.set_playback_speed(self.settings.playback_speed);
+        }
         self.audio.set_looping(video.is_short);
         if video.is_short {
             if let Some(pos) = self.home_shorts.iter().position(|s| s.video_id == vid_id) {
@@ -614,21 +626,36 @@ impl YtApp {
         }
 
         // Resolve online audio + ALL video streams (up to 8K/4K/1080p Premium/HDR/AV1)
+        // Use warm media_cache (< 20 min old) for instant 0ms startup on prefetched Shorts / re-opened videos!
         self.media_req_counter += 1;
         let req_id = self.media_req_counter;
-        let yt = self.yt.clone();
-        let tx = self.async_tx.clone();
-        let aq = self.settings.audio_quality;
-        let v_clone = video.clone();
-        self.rt.spawn(async move {
-            let result = yt.resolve_media_streams(&v_clone.video_id, aq).await;
-            let _ = tx.send(AsyncMsg::MediaResolved {
+        let cached_media = self
+            .media_cache
+            .get(&vid_id)
+            .filter(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
+            .map(|(a, b, _)| (a.clone(), b.clone()));
+        if let Some(pair) = cached_media {
+            let _ = self.async_tx.send(AsyncMsg::MediaResolved {
                 req_id,
-                video: v_clone,
+                video: video.clone(),
                 resume_secs: None,
-                result,
+                result: Ok(pair),
             });
-        });
+        } else {
+            let yt = self.yt.clone();
+            let tx = self.async_tx.clone();
+            let aq = self.settings.audio_quality;
+            let v_clone = video.clone();
+            self.rt.spawn(async move {
+                let result = yt.resolve_media_streams(&v_clone.video_id, aq).await;
+                let _ = tx.send(AsyncMsg::MediaResolved {
+                    req_id,
+                    video: v_clone,
+                    resume_secs: None,
+                    result,
+                });
+            });
+        }
 
         // Also fetch (or use cached) full Watch Page metadata (description, chapters, likes, comments, related videos)
         self.selected_related_chip = None;
@@ -652,19 +679,38 @@ impl YtApp {
             });
         }
 
-        // Prefetch the next Short's Watch metadata in background so swiping Shorts NEVER shows "@Shorts" placeholder!
+        // Prefetch the next Short's Watch metadata AND stream URLs in background so swiping Shorts is instant!
         if video.is_short {
             if let Some(next_short) = self.home_shorts.get(self.shorts_index + 1).cloned() {
                 if !self.watch_cache.contains_key(&next_short.video_id) {
                     let yt_pre = self.yt.clone();
                     let tx_pre = self.async_tx.clone();
+                    let ns_meta = next_short.clone();
                     self.rt.spawn(async move {
                         let res = yt_pre
-                            .get_watch_page(&next_short.video_id, Some(&next_short))
+                            .get_watch_page(&ns_meta.video_id, Some(&ns_meta))
                             .await;
                         let _ = tx_pre.send(AsyncMsg::WatchLoaded {
-                            video_id: next_short.video_id,
+                            video_id: ns_meta.video_id,
                             result: res,
+                        });
+                    });
+                }
+                let has_fresh_media = self
+                    .media_cache
+                    .get(&next_short.video_id)
+                    .map(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
+                    .unwrap_or(false);
+                if !has_fresh_media {
+                    let yt_pre = self.yt.clone();
+                    let tx_pre = self.async_tx.clone();
+                    let aq = self.settings.audio_quality;
+                    let ns_id = next_short.video_id.clone();
+                    self.rt.spawn(async move {
+                        let result = yt_pre.resolve_media_streams(&ns_id, aq).await;
+                        let _ = tx_pre.send(AsyncMsg::MediaPrefetched {
+                            video_id: ns_id,
+                            result,
                         });
                     });
                 }
@@ -1471,6 +1517,20 @@ impl YtApp {
                     }
                     match result {
                         Ok((audio_stream, vbundle)) => {
+                            if self.media_cache.len() >= 24 {
+                                if let Some(oldest_key) = self
+                                    .media_cache
+                                    .iter()
+                                    .min_by_key(|(_, (_, _, ts))| *ts)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.media_cache.remove(&oldest_key);
+                                }
+                            }
+                            self.media_cache.insert(
+                                video.video_id.clone(),
+                                (audio_stream.clone(), vbundle.clone(), Instant::now()),
+                            );
                             let has_video_stream = !vbundle.streams.is_empty();
                             // Synchronized A/V startup: load audio paused while GPU decoder decodes frame #1!
                             let gen = self.audio.load_and_play(
@@ -1508,6 +1568,22 @@ impl YtApp {
                             self.awaiting_video_first_frame = None;
                             self.show_toast(format!("Playback failed: {e}"));
                         }
+                    }
+                }
+                AsyncMsg::MediaPrefetched { video_id, result } => {
+                    if let Ok((audio_stream, vbundle)) = result {
+                        if self.media_cache.len() >= 24 {
+                            if let Some(oldest_key) = self
+                                .media_cache
+                                .iter()
+                                .min_by_key(|(_, (_, _, ts))| *ts)
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.media_cache.remove(&oldest_key);
+                            }
+                        }
+                        self.media_cache
+                            .insert(video_id, (audio_stream, vbundle, Instant::now()));
                     }
                 }
                 AsyncMsg::DownloadResolved { video, result } => {
@@ -1857,9 +1933,19 @@ impl YtApp {
                 }
                 UiIntent::SetPlaybackSpeed(s) => {
                     self.settings.playback_speed = s;
+                    self.hold_2x_active = false;
                     self.audio.set_playback_speed(s);
                     self.save_settings();
                     self.show_toast(format!("Playback speed: {s:.2}x"));
+                }
+                UiIntent::SetHold2xSpeed(enable) => {
+                    if enable && !self.hold_2x_active {
+                        self.hold_2x_active = true;
+                        self.audio.set_playback_speed(2.0);
+                    } else if !enable && self.hold_2x_active {
+                        self.hold_2x_active = false;
+                        self.audio.set_playback_speed(self.settings.playback_speed);
+                    }
                 }
                 UiIntent::ToggleStatsForNerds => {
                     self.settings.show_stats_for_nerds = !self.settings.show_stats_for_nerds;

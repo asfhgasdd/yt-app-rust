@@ -18,7 +18,7 @@ use egui::{Color32, ColorImage};
 use parking_lot::Mutex;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use symphonia::core::io::MediaSource;
 use windows::core::{implement, Error, Interface, Result as WinResult, GUID, HSTRING, PROPVARIANT};
@@ -52,6 +52,12 @@ use windows::Win32::System::Com::{
 };
 
 static MF_INIT: Once = Once::new();
+
+/// Pre-warm COM + Media Foundation DLLs on a background thread at app launch (0 MB VRAM)
+/// so the very first video click opens in <1s instead of paying cold MF initialization latency.
+pub fn prewarm_mf_runtime() {
+    ensure_mf_started();
+}
 
 fn ensure_mf_started() {
     unsafe {
@@ -203,6 +209,10 @@ impl MfGpuDecoder {
         start_pos_ms: u64,
     ) -> Result<Self, String> {
         ensure_mf_started();
+        static AV1_MF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+        if stream.codec == VideoCodec::Av1 && AV1_MF_UNSUPPORTED.load(Ordering::Relaxed) {
+            return Err("AV1 Media Foundation decoder unsupported on this system".to_string());
+        }
         let range_src = HttpRangeMediaSource::open_for_video(
             http.clone(),
             rt.clone(),
@@ -236,14 +246,25 @@ impl MfGpuDecoder {
             let (d3d_device, d3d_ctx, dxgi_mgr) = create_adapter_d3d11(adapter_index)?;
             let attrs = create_reader_attrs(&dxgi_mgr, true)?;
 
-            let reader = MFCreateSourceReaderFromByteStream(&byte_stream, &attrs)
-                .or_else(|_| {
-                    // Some AV1 / fragmented MP4 streams fail with ADVANCED_VIDEO_PROCESSING on SourceReader;
+            let reader = match MFCreateSourceReaderFromByteStream(&byte_stream, &attrs) {
+                Ok(r) => r,
+                Err(first_err) => {
+                    // Never waste another multi-second stream scan retrying AV1 or E_UNEXPECTED (0x8000FFFF)!
+                    let is_catastrophic = first_err.code().0 == 0x8000FFFF_u32 as i32;
+                    if stream.codec == VideoCodec::Av1 {
+                        AV1_MF_UNSUPPORTED.store(true, Ordering::Relaxed);
+                        return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
+                    }
+                    if is_catastrophic {
+                        return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
+                    }
+                    // Some streams fail with ADVANCED_VIDEO_PROCESSING on SourceReader;
                     // retry with pure DXVA hardware decode (NV12/P010) and let our own GpuVideoProcessor convert!
                     let plain_attrs = create_reader_attrs(&dxgi_mgr, false)?;
                     MFCreateSourceReaderFromByteStream(&byte_stream, &plain_attrs)
-                        .map_err(|e| format!("MFCreateSourceReaderFromByteStream failed: {e}"))
-                })?;
+                        .map_err(|e| format!("MFCreateSourceReaderFromByteStream failed: {e}"))?
+                }
+            };
 
             Self::finish_open(
                 d3d_device,

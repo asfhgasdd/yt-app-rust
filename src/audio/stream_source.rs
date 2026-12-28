@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use symphonia::core::io::MediaSource;
 
-const CHUNK_SIZE: u64 = 512 * 1024; // 512 KB (~32s of 128 kbps audio per chunk)
-const MAX_CACHED_CHUNKS: usize = 8; // Hard cap: 4 MB RAM max per active stream
-const PREFETCH_AHEAD: u64 = 2; // Always keep next 2 chunks (~64s) prefetched in background!
+const CHUNK_SIZE: u64 = 128 * 1024; // 128 KB (~8s of 128 kbps audio -> fast initial startup)
+const MAX_CACHED_CHUNKS: usize = 32; // Hard cap: 4 MB RAM max per active stream
+const PREFETCH_AHEAD: u64 = 3; // Keep next 3 chunks (~24s) prefetched over warm H2 connection
 
 struct ChunkStore {
     chunks: HashMap<u64, Vec<u8>>,
@@ -59,8 +59,8 @@ impl HttpRangeMediaSource {
         )
     }
 
-    /// Ultra-fast startup tuning for 1080p/1440p/4K60 HDR/8K video streams (256 KB initial chunks
-    /// so MOOV/header loads in ~50ms, 8 MB LRU cache, 2 MB lookahead).
+    /// Ultra-fast startup tuning for 1080p/1440p/4K60 HDR/8K video streams (192 KB chunks,
+    /// warm H2 lookahead of 4 chunks + tail Cues/moov prefetch, ~9 MB LRU cache).
     pub fn open_for_video(
         client: reqwest::Client,
         rt: tokio::runtime::Handle,
@@ -76,9 +76,9 @@ impl HttpRangeMediaSource {
             user_agent,
             known_len,
             cancel,
-            256 * 1024,
-            32,
-            8,
+            192 * 1024,
+            48,
+            4,
         )
     }
 
@@ -119,20 +119,28 @@ impl HttpRangeMediaSource {
             cancel,
         };
 
-        // Fetch chunk 0 synchronously to validate stream & learn exact total_len,
-        // while immediately kicking off background prefetch of chunks 1..=2!
+        // Fetch chunk 0 first on a single connection so TLS+HTTP/2 is established cleanly
+        // without triggering googlevideo.com concurrent-connection throttling!
         src.ensure_chunk(0)
-            .map_err(|e| format!("Failed opening audio stream: {e}"))?;
+            .map_err(|e| format!("Failed opening stream: {e}"))?;
 
-        {
+        let discovered_total = {
             let mut st = src.store.0.lock();
             if st.total_len == 0 {
                 if let Some(first) = st.chunks.get(&0) {
                     st.total_len = first.len() as u64;
                 }
             }
-        }
+            st.total_len
+        };
+        // Now that the HTTP/2 connection is warm, multiplex lookahead + tail chunk (WebM Cues / MP4 moov)!
         src.schedule_prefetch_from(0);
+        if discovered_total > chunk_size {
+            let last_chunk = (discovered_total - 1) / chunk_size;
+            if last_chunk > prefetch_ahead {
+                src.spawn_chunk_fetch(last_chunk);
+            }
+        }
         Ok(src)
     }
 

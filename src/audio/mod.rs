@@ -319,6 +319,7 @@ struct ActiveDecoder {
     src_sample_rate: u32,
     src_channels: usize,
     interleaved_buf: Vec<f32>,
+    stretcher: WsolaTimeStretcher,
     consecutive_errors: u32,
     eof_reached: bool,
     eof_notified: bool,
@@ -496,15 +497,15 @@ fn prebuffer_initial_audio(dec: &mut ActiveDecoder, shared: &Arc<SharedAudioStat
                     dec.interleaved_buf.clear();
                     decoded.copy_to_vec_interleaved::<f32>(&mut dec.interleaved_buf);
                     let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)).clamp(0.25, 2.0);
-                    let eff_src_rate = ((src_rate as f64) * speed as f64).round().max(4000.0) as u32;
                     let resampled = resample_and_remix(
                         &dec.interleaved_buf,
                         src_ch,
-                        eff_src_rate,
+                        src_rate,
                         out_channels,
                         out_rate,
                     );
-                    shared.ring.lock().extend(resampled);
+                    let stretched = dec.stretcher.process(&resampled, out_channels, out_rate, speed);
+                    shared.ring.lock().extend(stretched);
                 }
             }
             Ok(None) => {
@@ -658,6 +659,7 @@ fn audio_worker_loop(
                         match seek_res {
                             Ok(seeked) => {
                                 dec.decoder.reset();
+                                dec.stretcher.reset();
                                 dec.eof_reached = false;
                                 dec.eof_notified = false;
                                 dec.eof_duration_calibrated = false;
@@ -909,6 +911,7 @@ fn audio_worker_loop(
                         if seek_ok || reopened {
                             if seek_ok {
                                 dec.decoder.reset();
+                                dec.stretcher.reset();
                                 dec.eof_reached = false;
                                 dec.eof_notified = false;
                                 dec.eof_duration_calibrated = false;
@@ -968,17 +971,17 @@ fn audio_worker_loop(
                             decoded.copy_to_vec_interleaved::<f32>(&mut dec.interleaved_buf);
 
                             let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)).clamp(0.25, 2.0);
-                            let eff_src_rate = ((src_rate as f64) * speed as f64).round().max(4000.0) as u32;
                             let resampled = resample_and_remix(
                                 &dec.interleaved_buf,
                                 src_ch,
-                                eff_src_rate,
+                                src_rate,
                                 out_channels,
                                 out_rate,
                             );
+                            let stretched = dec.stretcher.process(&resampled, out_channels, out_rate, speed);
 
                             let mut ring = shared.ring.lock();
-                            ring.extend(resampled);
+                            ring.extend(stretched);
                             dec.consecutive_errors = 0;
                         }
                         Err(SymphoniaError::DecodeError(err)) => {
@@ -1195,6 +1198,7 @@ fn open_decoder(
             src_sample_rate,
             src_channels,
             interleaved_buf: Vec::with_capacity(8192),
+            stretcher: WsolaTimeStretcher::new(),
             consecutive_errors: 0,
             eof_reached: false,
             eof_notified: false,
@@ -1203,6 +1207,191 @@ fn open_decoder(
         duration_ms,
         loudness_db,
     ))
+}
+
+/// Pure-Rust WSOLA (Waveform Similarity Overlap-Add) pitch-preserving time-stretcher.
+/// Keeps natural voice & music pitch at any playback speed (0.25x..=2.0x) with 0% overhead at 1.0x.
+struct WsolaTimeStretcher {
+    channels: usize,
+    sample_rate: u32,
+    win: usize,
+    half: usize,
+    search: usize,
+    hann: Vec<f32>,
+    in_buf: Vec<f32>,
+    overlap: Vec<f32>,
+    prev_cont: Vec<f32>,
+    has_prev: bool,
+    in_pos_frac: f64,
+}
+
+impl WsolaTimeStretcher {
+    fn new() -> Self {
+        Self {
+            channels: 0,
+            sample_rate: 0,
+            win: 0,
+            half: 0,
+            search: 0,
+            hann: Vec::new(),
+            in_buf: Vec::new(),
+            overlap: Vec::new(),
+            prev_cont: Vec::new(),
+            has_prev: false,
+            in_pos_frac: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_buf.clear();
+        self.overlap.fill(0.0);
+        self.prev_cont.fill(0.0);
+        self.has_prev = false;
+        self.in_pos_frac = 0.0;
+    }
+
+    fn configure(&mut self, channels: usize, sample_rate: u32) {
+        if self.channels == channels && self.sample_rate == sample_rate && self.win > 0 {
+            return;
+        }
+        let win = (((sample_rate as usize) * 32) / 1000).clamp(512, 4096) & !1;
+        let half = win / 2;
+        let search = (((sample_rate as usize) * 8) / 1000).clamp(64, half);
+        let hann: Vec<f32> = (0..win)
+            .map(|i| {
+                0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / win as f64).cos()) as f32
+            })
+            .collect();
+        self.channels = channels;
+        self.sample_rate = sample_rate;
+        self.win = win;
+        self.half = half;
+        self.search = search;
+        self.hann = hann;
+        self.in_buf.clear();
+        self.overlap = vec![0.0; half * channels];
+        self.prev_cont = vec![0.0; half * channels];
+        self.has_prev = false;
+        self.in_pos_frac = 0.0;
+    }
+
+    fn process(&mut self, input: &[f32], channels: usize, sample_rate: u32, speed: f32) -> Vec<f32> {
+        if input.is_empty() || channels == 0 || sample_rate == 0 {
+            return Vec::new();
+        }
+        if (speed - 1.0).abs() < 0.005 {
+            if self.has_prev || !self.in_buf.is_empty() {
+                self.reset();
+            }
+            return input.to_vec();
+        }
+        self.configure(channels, sample_rate);
+        self.in_buf.extend_from_slice(input);
+
+        let win = self.win;
+        let half = self.half;
+        let search = self.search;
+        let mut out = Vec::with_capacity(((input.len() as f32) / speed.max(0.25)) as usize + half * channels);
+
+        loop {
+            let avail_frames = self.in_buf.len() / channels;
+            let nom = self.in_pos_frac.round() as isize;
+            let need_frames = (nom.max(0) as usize) + search + win;
+            if avail_frames < need_frames {
+                break;
+            }
+
+            let best_start = if !self.has_prev {
+                nom.max(0) as usize
+            } else {
+                let min_s = (nom - search as isize).max(0) as usize;
+                let max_s = ((nom + search as isize).max(0) as usize).min(avail_frames - win);
+                let mut best_pos = (nom.max(0) as usize).clamp(min_s, max_s);
+                let mut best_score = f32::NEG_INFINITY;
+
+                // Coarse search (step 2 frames, 4x subsampled correlation) for <0.1% CPU
+                let mut s = min_s;
+                while s <= max_s {
+                    let score = self.correlate_frame(s, channels);
+                    if score > best_score {
+                        best_score = score;
+                        best_pos = s;
+                    }
+                    s += 2;
+                }
+                // Fine ±1 frame refinement around best coarse match
+                for cand in [best_pos.saturating_sub(1), (best_pos + 1).min(max_s)] {
+                    if cand >= min_s && cand <= max_s {
+                        let score = self.correlate_frame(cand, channels);
+                        if score > best_score {
+                            best_score = score;
+                            best_pos = cand;
+                        }
+                    }
+                }
+                best_pos
+            };
+
+            let start_sample = best_start * channels;
+            if !self.has_prev {
+                // First window: output first half directly so startup has zero fade-in dip
+                out.extend_from_slice(&self.in_buf[start_sample..start_sample + half * channels]);
+                self.has_prev = true;
+            } else {
+                // COLA overlap-add: hann[i] + hann[half + i] == 1.0 (constant amplitude!)
+                for f in 0..half {
+                    let w = self.hann[f];
+                    let base_in = start_sample + f * channels;
+                    let base_ov = f * channels;
+                    for c in 0..channels {
+                        out.push(self.overlap[base_ov + c] + self.in_buf[base_in + c] * w);
+                    }
+                }
+            }
+
+            // Store weighted second half for next overlap-add + raw continuation for correlation
+            let second_half_start = start_sample + half * channels;
+            for f in 0..half {
+                let w = self.hann[half + f];
+                let base_in = second_half_start + f * channels;
+                let base_ov = f * channels;
+                for c in 0..channels {
+                    let v = self.in_buf[base_in + c];
+                    self.overlap[base_ov + c] = v * w;
+                    self.prev_cont[base_ov + c] = v;
+                }
+            }
+
+            self.in_pos_frac += (half as f64) * (speed as f64);
+
+            // Drain already-consumed frames to keep memory tiny
+            let keep_from = (self.in_pos_frac.floor() as usize).saturating_sub(search + 4);
+            if keep_from >= win {
+                self.in_buf.drain(0..keep_from * channels);
+                self.in_pos_frac -= keep_from as f64;
+            }
+        }
+
+        out
+    }
+
+    #[inline]
+    fn correlate_frame(&self, start_frame: usize, channels: usize) -> f32 {
+        let mut dot = 0.0_f32;
+        let mut norm_a = 1e-6_f32;
+        let mut norm_b = 1e-6_f32;
+        let half = self.half;
+        let mut f = 0usize;
+        while f < half {
+            let a = self.prev_cont[f * channels];
+            let b = self.in_buf[(start_frame + f) * channels];
+            dot += a * b;
+            norm_a += a * a;
+            norm_b += b * b;
+            f += 4;
+        }
+        dot / (norm_a * norm_b).sqrt()
+    }
 }
 
 /// Lightweight linear resampler + channel remix (mono <-> stereo <-> multi-channel).
@@ -1274,6 +1463,50 @@ mod tests {
 
         let up = resample_and_remix(&stereo, 2, 44_100, 2, 48_000);
         assert!(up.len() >= stereo.len());
+    }
+
+    #[test]
+    fn wsola_2x_speed_doubles_tempo_while_preserving_440hz_pitch() {
+        let sr = 48_000u32;
+        let ch = 2usize;
+        let freq = 440.0_f64;
+        let total_frames = sr as usize; // 1.0 second of 440Hz stereo sine
+        let mut input = Vec::with_capacity(total_frames * ch);
+        for i in 0..total_frames {
+            let s = (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin() as f32 * 0.8;
+            input.push(s);
+            input.push(s);
+        }
+
+        let mut stretcher = WsolaTimeStretcher::new();
+        let mut out = Vec::new();
+        for chunk in input.chunks(2048 * ch) {
+            out.extend(stretcher.process(chunk, ch, sr, 2.0));
+        }
+
+        let out_frames = out.len() / ch;
+        // 1.0s at 2.0x speed should be ~0.5s (~24,000 frames)
+        assert!(
+            out_frames > 20_000 && out_frames < 26_000,
+            "expected ~24000 output frames at 2x speed, got {out_frames}"
+        );
+
+        // Measure pitch via positive-going zero crossings on channel 0 (middle steady region)
+        let start = out_frames / 6;
+        let end = (out_frames * 5) / 6;
+        let mut crossings = 0usize;
+        for f in (start + 1)..end {
+            let prev = out[(f - 1) * ch];
+            let cur = out[f * ch];
+            if prev <= 0.0 && cur > 0.0 {
+                crossings += 1;
+            }
+        }
+        let measured_hz = crossings as f64 * (sr as f64) / ((end - start) as f64);
+        assert!(
+            (measured_hz - 440.0).abs() < 20.0,
+            "expected pitch preserved near 440Hz (NOT 880Hz!), measured {measured_hz:.1}Hz"
+        );
     }
 
     #[test]

@@ -111,6 +111,7 @@ pub enum UiIntent {
     SetDecodeMode(DecodeMode),
     SetCodecPref(CodecPreference),
     SetPlaybackSpeed(f32),
+    SetHold2xSpeed(bool),
     ToggleStatsForNerds,
     ToggleLike(VideoItem),
     ToggleDislike(VideoItem),
@@ -735,6 +736,76 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
 /// Video Upscaling + HDR + Decode Mode + Codec + Speed + Stats for Nerds), PiP, Theater,
 /// Fullscreen, Channel + Subscribe, Like/Dislike/Share/Download, Description + Chapters,
 /// Comments, and Up Next recommended videos!
+fn handle_hold_2x_and_click(
+    ui: &Ui,
+    vrect: Rect,
+    vresp: &egui::Response,
+    allow_canvas_gesture: bool,
+    allow_double_click_fs: bool,
+    intents: &mut Vec<UiIntent>,
+) {
+    let start_id = egui::Id::new("yt_hold2x_start");
+    let active_id = egui::Id::new("yt_hold2x_active");
+    let suppress_id = egui::Id::new("yt_hold2x_suppress");
+    let now = ui.ctx().input(|i| i.time);
+    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+
+    let mut press_start: Option<f64> = ui.ctx().data(|d| d.get_temp(start_id)).unwrap_or(None);
+    let mut active_2x: bool = ui.ctx().data(|d| d.get_temp(active_id)).unwrap_or(false);
+    let mut suppress_click: bool = ui.ctx().data(|d| d.get_temp(suppress_id)).unwrap_or(false);
+
+    if allow_canvas_gesture && vresp.is_pointer_button_down_on() && primary_down {
+        let t0 = *press_start.get_or_insert(now);
+        if now - t0 >= 0.25 {
+            if !active_2x {
+                active_2x = true;
+                suppress_click = true;
+                intents.push(UiIntent::SetHold2xSpeed(true));
+            }
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    } else if !primary_down {
+        press_start = None;
+        if active_2x {
+            active_2x = false;
+            intents.push(UiIntent::SetHold2xSpeed(false));
+        }
+    }
+
+    if active_2x {
+        // Authentic desktop youtube.com top-center "2x  ▶▶" speed boost pill!
+        let p = ui.painter();
+        let pill = Rect::from_center_size(pos2(vrect.center().x, vrect.top() + 30.0), vec2(84.0, 32.0));
+        p.rect_filled(pill, CornerRadius::same(16), Color32::from_rgba_unmultiplied(12, 12, 12, 195));
+        p.text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            "2x  ▶▶",
+            egui::FontId::proportional(13.5),
+            Color32::WHITE,
+        );
+        ui.ctx().request_repaint();
+    }
+
+    if allow_double_click_fs && vresp.double_clicked() && allow_canvas_gesture {
+        suppress_click = false;
+        intents.push(UiIntent::ToggleFullscreen);
+    } else if vresp.clicked() && allow_canvas_gesture {
+        if suppress_click {
+            suppress_click = false;
+        } else {
+            intents.push(UiIntent::TogglePlayPause);
+        }
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(start_id, press_start);
+        d.insert_temp(active_id, active_2x);
+        d.insert_temp(suppress_id, suppress_click);
+    });
+}
+
 fn clamp_single_line(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -891,11 +962,19 @@ pub fn render_video_player_box(
         ui.ctx().request_repaint();
     }
 
-    if vresp.double_clicked() {
-        intents.push(UiIntent::ToggleFullscreen);
-    } else if vresp.clicked() {
-        intents.push(UiIntent::TogglePlayPause);
-    }
+    // Hold-click on video canvas for 2x speed (exact youtube.com behavior: >=250ms hold -> 2x pill, release -> restore speed without pausing!)
+    let hud_zone = Rect::from_min_max(pos2(vrect.left(), vrect.bottom() - 68.0), vrect.max);
+    let pointer_in_hud = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos().map(|pt| hud_zone.contains(pt)).unwrap_or(false));
+    handle_hold_2x_and_click(
+        ui,
+        vrect,
+        &vresp,
+        !pointer_in_hud && !*v.player_menu_open,
+        true,
+        intents,
+    );
 
     // 1b. Translucent Center OSD Feedback Pill (keyboard Play/Pause, +10s/-5s, Volume %, Speed 1.25x!)
     if let Some((osd_text, alpha)) = v.player_osd {
@@ -2972,9 +3051,14 @@ fn render_shorts_player_box(
     let pointer_on_bar = ui
         .ctx()
         .input(|i| i.pointer.hover_pos().map(|pt| bar_hit_r.contains(pt)).unwrap_or(false));
-    if vresp.clicked() && !pointer_on_bar {
-        intents.push(UiIntent::TogglePlayPause);
-    }
+    handle_hold_2x_and_click(
+        ui,
+        vrect,
+        &vresp,
+        !pointer_on_bar && !*v.player_menu_open,
+        false,
+        intents,
+    );
 
     // Center subtle Play circle when paused
     if !v.is_playing && !v.video_loading {

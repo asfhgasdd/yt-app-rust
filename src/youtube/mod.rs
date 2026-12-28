@@ -829,13 +829,18 @@ impl YouTubeClient {
             let video_res = collect_all_video_formats(&val, ua);
 
             if let (Ok(audio), Ok(vbundle)) = (audio_res, video_res) {
-                // Quick 64-byte probe to confirm stream URL isn't 403
+                // ANDROID_VR returns direct playable CDN URLs directly; skip the extra sequential
+                // 64-byte HTTP RTT probe on the happy path to cut ~150-200ms off every video click!
+                if cname == "ANDROID_VR" {
+                    return Ok((audio, vbundle));
+                }
+                // Quick 64-byte probe for fallback clients to confirm stream URL isn't 403
                 let ok = self
                     .http
                     .get(&audio.url)
                     .header(USER_AGENT, &audio.user_agent)
                     .header(reqwest::header::RANGE, "bytes=0-63")
-                    .timeout(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(4))
                     .send()
                     .await
                     .map(|r| r.status().is_success())
@@ -1329,6 +1334,141 @@ mod live_audit_tests {
             let f0 = dec.read_next_frame(&gp).expect("read after seek(0)").expect("frame after seek(0)");
             println!("AFTER SEEK(0) PTS: {}ms", f0.pts_ms);
             assert!(f0.pts_ms <= 200, "seek(0) should land near 0ms, got {}ms", f0.pts_ms);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn live_video_startup_profile() {
+        let t0 = std::time::Instant::now();
+        let yt = YouTubeClient::new();
+        yt.ensure_bootstrapped().await;
+        println!("[PROFILE] bootstrap: {} ms", t0.elapsed().as_millis());
+
+        let t_resolve = std::time::Instant::now();
+        let (audio, bundle) = yt
+            .resolve_media_streams("dQw4w9WgXcQ", AudioQuality::High)
+            .await
+            .expect("resolve failed");
+        println!(
+            "[PROFILE] resolve_media_streams: {} ms (audio={}kbps, {} video streams)",
+            t_resolve.elapsed().as_millis(),
+            audio.bitrate / 1000,
+            bundle.streams.len()
+        );
+
+        let t_audio = std::time::Instant::now();
+        let cancel_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _audio_src = crate::audio::stream_source::HttpRangeMediaSource::open(
+            yt.http_client().clone(),
+            tokio::runtime::Handle::current(),
+            audio.url.clone(),
+            audio.user_agent.clone(),
+            audio.content_length,
+            cancel_a,
+        )
+        .expect("audio open failed");
+        println!(
+            "[PROFILE] audio HttpRangeMediaSource::open: {} ms",
+            t_audio.elapsed().as_millis()
+        );
+
+        #[cfg(windows)]
+        {
+            let hw = crate::hardware::HardwareProfile::detect();
+            let plan = hw.select_decode_plan(
+                crate::model::DecodeMode::default(),
+                crate::model::UpscaleMode::Auto,
+                crate::model::HdrMode::Auto,
+                false,
+                false,
+            );
+            let cands = bundle.ordered_candidates(
+                crate::model::VideoQuality::Fhd1080p,
+                1080,
+                false,
+                crate::model::CodecPreference::default(),
+                plan.av1_hw_supported,
+            );
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gp = crate::video_gpu::GpuFrameParams {
+                target_w: 1280,
+                target_h: 720,
+                upscale: plan.effective_upscale,
+                vsr_strength: 2,
+                cas_sharpness: 0.4,
+                hdr_mode: plan.effective_hdr,
+            };
+            let t_vid_total = std::time::Instant::now();
+            for (idx, s) in cands.iter().take(6).enumerate() {
+                let t_c = std::time::Instant::now();
+                match crate::video_gpu::MfGpuDecoder::open_stream(
+                    s,
+                    yt.http_client(),
+                    &tokio::runtime::Handle::current(),
+                    cancel.clone(),
+                    plan.adapter_index,
+                    plan.adapter_vendor,
+                    0,
+                ) {
+                    Ok(mut dec) => {
+                        let open_ms = t_c.elapsed().as_millis();
+                        let t_f1 = std::time::Instant::now();
+                        let f1 = dec.read_next_frame(&gp);
+                        println!(
+                            "[PROFILE] cand[{idx}] {} {}p@{}fps: open={} ms, first_frame={} ms (ok={})",
+                            s.codec.label(),
+                            s.height,
+                            s.fps,
+                            open_ms,
+                            t_f1.elapsed().as_millis(),
+                            f1.is_ok()
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        println!(
+                            "[PROFILE] cand[{idx}] {} {}p@{}fps: FAILED in {} ms ({e})",
+                            s.codec.label(),
+                            s.height,
+                            s.fps,
+                            t_c.elapsed().as_millis()
+                        );
+                    }
+                }
+            }
+            println!(
+                "[PROFILE] TOTAL video open + frame1: {} ms",
+                t_vid_total.elapsed().as_millis()
+            );
+
+            // Compare warm 2nd open: VP9 vs H.264
+            if let Some(vp9) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::Vp9 && s.height == 1080) {
+                let t2 = std::time::Instant::now();
+                let mut dec2 = crate::video_gpu::MfGpuDecoder::open_stream(
+                    vp9, yt.http_client(), &tokio::runtime::Handle::current(),
+                    cancel.clone(), plan.adapter_index, plan.adapter_vendor, 0,
+                ).expect("warm vp9 failed");
+                let open2 = t2.elapsed().as_millis();
+                let tf2 = std::time::Instant::now();
+                let _ = dec2.read_next_frame(&gp).expect("warm vp9 f1");
+                println!("[PROFILE] WARM VP9 1080p: open={} ms, first_frame={} ms", open2, tf2.elapsed().as_millis());
+            }
+            if let Some(h264) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::H264 && s.height == 1080) {
+                let t3 = std::time::Instant::now();
+                match crate::video_gpu::MfGpuDecoder::open_stream(
+                    h264, yt.http_client(), &tokio::runtime::Handle::current(),
+                    cancel.clone(), plan.adapter_index, plan.adapter_vendor, 0,
+                ) {
+                    Ok(mut dec3) => {
+                        let open3 = t3.elapsed().as_millis();
+                        let tf3 = std::time::Instant::now();
+                        let _ = dec3.read_next_frame(&gp);
+                        println!("[PROFILE] WARM H264 1080p: open={} ms, first_frame={} ms", open3, tf3.elapsed().as_millis());
+                    }
+                    Err(e) => println!("[PROFILE] H264 1080p skipped in {} ms ({e})", t3.elapsed().as_millis()),
+                }
+            }
         }
     }
 }

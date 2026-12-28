@@ -731,9 +731,12 @@ impl VideoStreamBundle {
 
                 let codec_bonus: i64 = match codec_pref {
                     CodecPreference::AutoEfficient => match s.codec {
-                        VideoCodec::Av1 => if av1_hw_supported { 350 } else { 180 },
-                        VideoCodec::Vp9 => 320,
-                        VideoCodec::H264 => 260,
+                        // Prefer VP9 (up to 4K60/8K/HDR10 DXVA) and H.264 (instant MOOV DXVA)
+                        // ahead of AV1 in Auto mode because Windows Media Foundation's MP4 source
+                        // reader stalls/fails on YouTube's fragmented AV1 DASH streams over IStream.
+                        VideoCodec::Vp9 => 360,
+                        VideoCodec::H264 => 330,
+                        VideoCodec::Av1 => if av1_hw_supported { 180 } else { 120 },
                     },
                     CodecPreference::PreferAv1 => match s.codec {
                         VideoCodec::Av1 => 600,

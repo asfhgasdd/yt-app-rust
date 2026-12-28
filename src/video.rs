@@ -409,6 +409,9 @@ fn video_worker_loop(
     let mut consecutive_read_errors: u32 = 0;
 
     #[cfg(windows)]
+    crate::video_gpu::prewarm_mf_runtime();
+
+    #[cfg(windows)]
     let read_gpu_params = || crate::video_gpu::GpuFrameParams {
         target_w: target_w.load(Ordering::Relaxed),
         target_h: target_h.load(Ordering::Relaxed),
