@@ -212,6 +212,7 @@ struct YtApp {
     watch_data: Option<WatchPageData>,
     watch_cache: std::collections::HashMap<String, WatchPageData>,
     media_cache: std::collections::HashMap<String, (ResolvedStream, VideoStreamBundle, Instant)>,
+    media_prefetching: std::collections::HashSet<String>,
     selected_related_chip: Option<String>,
 
     channel_loading: bool,
@@ -385,6 +386,7 @@ impl YtApp {
             watch_data: None,
             watch_cache: std::collections::HashMap::new(),
             media_cache: std::collections::HashMap::new(),
+            media_prefetching: std::collections::HashSet::new(),
             selected_related_chip: None,
             channel_loading: false,
             channel_info: None,
@@ -701,7 +703,7 @@ impl YtApp {
                     .get(&next_short.video_id)
                     .map(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
                     .unwrap_or(false);
-                if !has_fresh_media {
+                if !has_fresh_media && self.media_prefetching.insert(next_short.video_id.clone()) {
                     let yt_pre = self.yt.clone();
                     let tx_pre = self.async_tx.clone();
                     let aq = self.settings.audio_quality;
@@ -1063,6 +1065,40 @@ impl YtApp {
         // 1. Live gaming detection every 4 seconds (avoids restarting video on brief alt-tabs!)
         if self.last_game_check.elapsed() >= Duration::from_secs(4) {
             self.last_game_check = Instant::now();
+            // Prefetch Up Next video streams when <= 15s remain so Autoplay Next transitions in 0ms!
+            if self.active_page == NavPage::Watch
+                && self.settings.autoplay_next
+                && self.audio.is_playing()
+            {
+                let dur = self.audio.duration_secs();
+                let pos = self.audio.position_secs();
+                if dur > 15.0 && (dur - pos) <= 15.0 {
+                    if let Some(next_id) = self
+                        .watch_data
+                        .as_ref()
+                        .and_then(|w| w.related_videos.first())
+                        .map(|v| v.video_id.clone())
+                    {
+                        let fresh = self
+                            .media_cache
+                            .get(&next_id)
+                            .map(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
+                            .unwrap_or(false);
+                        if !fresh && self.media_prefetching.insert(next_id.clone()) {
+                            let yt_pre = self.yt.clone();
+                            let tx_pre = self.async_tx.clone();
+                            let aq = self.settings.audio_quality;
+                            self.rt.spawn(async move {
+                                let result = yt_pre.resolve_media_streams(&next_id, aq).await;
+                                let _ = tx_pre.send(AsyncMsg::MediaPrefetched {
+                                    video_id: next_id,
+                                    result,
+                                });
+                            });
+                        }
+                    }
+                }
+            }
             let gaming_now = detect_active_game();
             if gaming_now != self.is_gaming {
                 self.is_gaming = gaming_now;
@@ -1571,6 +1607,7 @@ impl YtApp {
                     }
                 }
                 AsyncMsg::MediaPrefetched { video_id, result } => {
+                    self.media_prefetching.remove(&video_id);
                     if let Ok((audio_stream, vbundle)) = result {
                         if self.media_cache.len() >= 24 {
                             if let Some(oldest_key) = self

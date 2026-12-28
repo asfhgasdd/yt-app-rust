@@ -69,7 +69,20 @@ impl HttpRangeMediaSource {
         known_len: Option<u64>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        Self::open_with_tuning(
+        Self::begin_open_for_video(client, rt, url, user_agent, known_len, cancel).finish_open()
+    }
+
+    /// Non-blocking start for video streams: spawns chunk 0 on Tokio immediately so the caller
+    /// can initialize D3D11/DXGI in parallel while chunk 0 flies over the network, then call `finish_open()`.
+    pub fn begin_open_for_video(
+        client: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        url: String,
+        user_agent: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let src = Self::new_unopened(
             client,
             rt,
             url,
@@ -79,7 +92,47 @@ impl HttpRangeMediaSource {
             192 * 1024,
             48,
             4,
-        )
+        );
+        src.spawn_chunk_fetch(0);
+        src
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_unopened(
+        client: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        url: String,
+        user_agent: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        chunk_size: u64,
+        max_cached_chunks: usize,
+        prefetch_ahead: u64,
+    ) -> Self {
+        let store = Arc::new((
+            Mutex::new(ChunkStore {
+                chunks: HashMap::new(),
+                lru: VecDeque::new(),
+                in_flight: HashSet::new(),
+                errors: HashMap::new(),
+                total_len: known_len.unwrap_or(0),
+                active_chunk: 0,
+            }),
+            Condvar::new(),
+        ));
+
+        Self {
+            client,
+            rt,
+            url,
+            user_agent,
+            pos: 0,
+            chunk_size,
+            max_cached_chunks,
+            prefetch_ahead,
+            store,
+            cancel,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -94,38 +147,29 @@ impl HttpRangeMediaSource {
         max_cached_chunks: usize,
         prefetch_ahead: u64,
     ) -> Result<Self, String> {
-        let store = Arc::new((
-            Mutex::new(ChunkStore {
-                chunks: HashMap::new(),
-                lru: VecDeque::new(),
-                in_flight: HashSet::new(),
-                errors: HashMap::new(),
-                total_len: known_len.unwrap_or(0),
-                active_chunk: 0,
-            }),
-            Condvar::new(),
-        ));
-
-        let mut src = Self {
+        Self::new_unopened(
             client,
             rt,
             url,
             user_agent,
-            pos: 0,
+            known_len,
+            cancel,
             chunk_size,
             max_cached_chunks,
             prefetch_ahead,
-            store,
-            cancel,
-        };
+        )
+        .finish_open()
+    }
 
+    /// Wait for chunk 0 to arrive, then multiplex lookahead + tail chunk over the warm HTTP/2 connection.
+    pub fn finish_open(mut self) -> Result<Self, String> {
         // Fetch chunk 0 first on a single connection so TLS+HTTP/2 is established cleanly
         // without triggering googlevideo.com concurrent-connection throttling!
-        src.ensure_chunk(0)
+        self.ensure_chunk(0)
             .map_err(|e| format!("Failed opening stream: {e}"))?;
 
         let discovered_total = {
-            let mut st = src.store.0.lock();
+            let mut st = self.store.0.lock();
             if st.total_len == 0 {
                 if let Some(first) = st.chunks.get(&0) {
                     st.total_len = first.len() as u64;
@@ -134,14 +178,14 @@ impl HttpRangeMediaSource {
             st.total_len
         };
         // Now that the HTTP/2 connection is warm, multiplex lookahead + tail chunk (WebM Cues / MP4 moov)!
-        src.schedule_prefetch_from(0);
-        if discovered_total > chunk_size {
-            let last_chunk = (discovered_total - 1) / chunk_size;
-            if last_chunk > prefetch_ahead {
-                src.spawn_chunk_fetch(last_chunk);
+        self.schedule_prefetch_from(0);
+        if discovered_total > self.chunk_size {
+            let last_chunk = (discovered_total - 1) / self.chunk_size;
+            if last_chunk > self.prefetch_ahead {
+                self.spawn_chunk_fetch(last_chunk);
             }
         }
-        Ok(src)
+        Ok(self)
     }
 
     fn total_len(&self) -> u64 {

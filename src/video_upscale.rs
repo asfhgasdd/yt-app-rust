@@ -12,6 +12,7 @@
 
 use crate::hardware::GpuVendor;
 use crate::model::{HdrMode, UpscaleMode};
+use std::sync::OnceLock;
 use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -636,34 +637,51 @@ impl GpuVideoProcessor {
     }
 }
 
+static POST_PROCESS_CS_BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn cached_post_process_bytecode() -> Option<&'static [u8]> {
+    POST_PROCESS_CS_BYTECODE
+        .get_or_init(|| unsafe {
+            let mut blob = None;
+            let ok = D3DCompile(
+                POST_PROCESS_HLSL.as_ptr() as *const _,
+                POST_PROCESS_HLSL.len(),
+                None,
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_0"),
+                0,
+                0,
+                &mut blob,
+                None,
+            );
+            if ok.is_err() {
+                return None;
+            }
+            let blob = blob?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer() as *const u8,
+                blob.GetBufferSize(),
+            );
+            Some(bytes.to_vec())
+        })
+        .as_deref()
+}
+
+/// Pre-compile the HLSL compute shader bytecode on a background CPU thread at app launch
+/// (0 MB VRAM) so opening a video never pays FXC compilation latency.
+pub fn precompile_post_process_shader() {
+    let _ = cached_post_process_bytecode();
+}
+
 fn compile_post_process_cs(
     device: &ID3D11Device,
 ) -> (Option<ID3D11ComputeShader>, Option<ID3D11Buffer>) {
+    let Some(bytes) = cached_post_process_bytecode() else {
+        return (None, None);
+    };
     unsafe {
-        let mut blob = None;
-        let ok = D3DCompile(
-            POST_PROCESS_HLSL.as_ptr() as *const _,
-            POST_PROCESS_HLSL.len(),
-            None,
-            None,
-            None,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_0"),
-            0,
-            0,
-            &mut blob,
-            None,
-        );
-        if ok.is_err() {
-            return (None, None);
-        }
-        let Some(blob) = blob else {
-            return (None, None);
-        };
-        let bytes = std::slice::from_raw_parts(
-            blob.GetBufferPointer() as *const u8,
-            blob.GetBufferSize(),
-        );
         let mut cs: Option<ID3D11ComputeShader> = None;
         if device.CreateComputeShader(bytes, None, Some(&mut cs)).is_err() {
             return (None, None);

@@ -42,7 +42,12 @@ impl YouTubeClient {
         let http = reqwest::Client::builder()
             .user_agent(DESKTOP_UA)
             .timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(2 * 1024 * 1024)
+            .http2_initial_connection_window_size(4 * 1024 * 1024)
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
             .build()
             .expect("Failed building reqwest client");
 
@@ -1340,6 +1345,8 @@ mod live_audit_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn live_video_startup_profile() {
+        #[cfg(windows)]
+        crate::video_gpu::prewarm_mf_runtime();
         let t0 = std::time::Instant::now();
         let yt = YouTubeClient::new();
         yt.ensure_bootstrapped().await;

@@ -1,6 +1,6 @@
 [package]
 name = "yt-rust"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Ultra-lightweight 100% pure-Rust YouTube desktop app with 1:1 website UI/UX, 8K/4K/1080p Premium AV1/VP9/H.264 GPU decode, NVIDIA VSR & HDR, FidelityFX CAS upscaling, Intel E-core / AMD X3D / iGPU gaming-aware optimizer, and best-in-class Picture-in-Picture"
 
@@ -23,7 +23,7 @@ rusty_h264-decoder = "1.0"
 rusty_h264-common = "1.0"
 
 # Async networking (pure-Rust rustls — zero OpenSSL)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "gzip", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }
 futures-util = "0.3"
 url = "2"

@@ -53,10 +53,11 @@ use windows::Win32::System::Com::{
 
 static MF_INIT: Once = Once::new();
 
-/// Pre-warm COM + Media Foundation DLLs on a background thread at app launch (0 MB VRAM)
-/// so the very first video click opens in <1s instead of paying cold MF initialization latency.
+/// Pre-warm COM + Media Foundation DLLs + HLSL compute shader bytecode on a background
+/// thread at app launch (0 MB VRAM) so the very first video click opens in <1s.
 pub fn prewarm_mf_runtime() {
     ensure_mf_started();
+    crate::video_upscale::precompile_post_process_shader();
 }
 
 fn ensure_mf_started() {
@@ -210,20 +211,22 @@ impl MfGpuDecoder {
     ) -> Result<Self, String> {
         ensure_mf_started();
         static AV1_MF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+        static H264_MF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
         if stream.codec == VideoCodec::Av1 && AV1_MF_UNSUPPORTED.load(Ordering::Relaxed) {
             return Err("AV1 Media Foundation decoder unsupported on this system".to_string());
         }
-        let range_src = HttpRangeMediaSource::open_for_video(
+        if stream.codec == VideoCodec::H264 && H264_MF_UNSUPPORTED.load(Ordering::Relaxed) {
+            return Err("H.264 fragmented MP4 Media Foundation stream unsupported on this system".to_string());
+        }
+        // Overlap HTTP chunk-0 download with D3D11/DXGI device creation to hide GPU init behind the network RTT!
+        let pending_src = HttpRangeMediaSource::begin_open_for_video(
             http.clone(),
             rt.clone(),
             stream.url.clone(),
             stream.user_agent.clone(),
             stream.content_length,
             cancel,
-        )?;
-        let total_len = range_src
-            .byte_len()
-            .unwrap_or(stream.content_length.unwrap_or(0));
+        );
 
         let (content_type, origin_name) = match stream.codec {
             VideoCodec::Vp9 => ("video/webm", "video.webm"),
@@ -231,6 +234,12 @@ impl MfGpuDecoder {
         };
 
         unsafe {
+            let (d3d_device, d3d_ctx, dxgi_mgr) = create_adapter_d3d11(adapter_index)?;
+            let range_src = pending_src.finish_open()?;
+            let total_len = range_src
+                .byte_len()
+                .unwrap_or(stream.content_length.unwrap_or(0));
+
             let com_stream: IStream = HttpRangeComStream {
                 inner: Mutex::new(range_src),
                 total_len,
@@ -243,7 +252,6 @@ impl MfGpuDecoder {
                 let _ = bs_attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &HSTRING::from(origin_name));
             }
 
-            let (d3d_device, d3d_ctx, dxgi_mgr) = create_adapter_d3d11(adapter_index)?;
             let attrs = create_reader_attrs(&dxgi_mgr, true)?;
 
             let reader = match MFCreateSourceReaderFromByteStream(&byte_stream, &attrs) {
@@ -256,6 +264,9 @@ impl MfGpuDecoder {
                         return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
                     }
                     if is_catastrophic {
+                        if stream.codec == VideoCodec::H264 {
+                            H264_MF_UNSUPPORTED.store(true, Ordering::Relaxed);
+                        }
                         return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
                     }
                     // Some streams fail with ADVANCED_VIDEO_PROCESSING on SourceReader;
