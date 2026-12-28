@@ -2523,6 +2523,9 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
                         ui.painter().rect_filled(br, CornerRadius::same(4), if item.is_live { YT_RED } else { Color32::from_rgba_unmultiplied(0, 0, 0, 215) });
                         ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, &dur, egui::FontId::proportional(11.5), Color32::WHITE);
                     }
+                    if resp.hovered() {
+                        intents.push(UiIntent::PrefetchVideo(item.video_id.clone()));
+                    }
                     if resp.clicked() {
                         intents.push(UiIntent::OpenVideo(item.clone()));
                     }

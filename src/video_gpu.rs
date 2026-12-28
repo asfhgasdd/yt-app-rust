@@ -755,9 +755,12 @@ fn compute_gpu_output_size(
     (out_w.max(64), out_h.max(36))
 }
 
+/// Single-pass AVX2 non-temporal streaming readback (`vmovntdqa`) directly from Uncached
+/// Write-Combined GPU staging memory -> RGBA `Color32` framebuffer (32 pixels / 2 cache lines
+/// per loop iteration, zero intermediate `row_scratch` copy!).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn swizzle_bgra_row_avx2(src: *const u32, dst: *mut u32, width: usize) {
+unsafe fn stream_swizzle_wc_bgra_row_avx2(src: *const u32, dst: *mut u32, width: usize) {
     use std::arch::x86_64::*;
     let shuf = _mm256_setr_epi8(
         2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
@@ -765,17 +768,45 @@ unsafe fn swizzle_bgra_row_avx2(src: *const u32, dst: *mut u32, width: usize) {
     );
     let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
     let mut x = 0usize;
+
+    // Advance until `src.add(x)` is 32-byte aligned so `_mm256_stream_load_si256` (`vmovntdqa`) is legal
+    while x < width && ((src.add(x) as usize) & 31) != 0 {
+        let bgra = *src.add(x);
+        let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);
+        *dst.add(x) = rb | (bgra & 0x0000_FF00) | 0xFF00_0000;
+        x += 1;
+    }
+
+    // 4x unrolled streaming load: 32 pixels (128 bytes = 2 cache lines) per iteration directly from WC GPU RAM!
+    while x + 32 <= width {
+        let p = src.add(x) as *const __m256i;
+        let v0 = _mm256_stream_load_si256(p);
+        let v1 = _mm256_stream_load_si256(p.add(1));
+        let v2 = _mm256_stream_load_si256(p.add(2));
+        let v3 = _mm256_stream_load_si256(p.add(3));
+        let r0 = _mm256_or_si256(_mm256_shuffle_epi8(v0, shuf), alpha);
+        let r1 = _mm256_or_si256(_mm256_shuffle_epi8(v1, shuf), alpha);
+        let r2 = _mm256_or_si256(_mm256_shuffle_epi8(v2, shuf), alpha);
+        let r3 = _mm256_or_si256(_mm256_shuffle_epi8(v3, shuf), alpha);
+        let d = dst.add(x) as *mut __m256i;
+        _mm256_storeu_si256(d, r0);
+        _mm256_storeu_si256(d.add(1), r1);
+        _mm256_storeu_si256(d.add(2), r2);
+        _mm256_storeu_si256(d.add(3), r3);
+        x += 32;
+    }
+
     while x + 8 <= width {
-        let v = _mm256_loadu_si256(src.add(x) as *const __m256i);
+        let v = _mm256_stream_load_si256(src.add(x) as *const __m256i);
         let rgba = _mm256_or_si256(_mm256_shuffle_epi8(v, shuf), alpha);
         _mm256_storeu_si256(dst.add(x) as *mut __m256i, rgba);
         x += 8;
     }
+
     while x < width {
         let bgra = *src.add(x);
         let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);
-        let g = bgra & 0x0000_FF00;
-        *dst.add(x) = rb | g | 0xFF00_0000;
+        *dst.add(x) = rb | (bgra & 0x0000_FF00) | 0xFF00_0000;
         x += 1;
     }
 }
@@ -787,27 +818,34 @@ unsafe fn bgra_to_color_image(
     height: usize,
     row_scratch: &mut Vec<u32>,
 ) -> ColorImage {
-    if row_scratch.len() < width {
-        row_scratch.resize(width, 0);
-    }
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
     let mut pixels: Vec<Color32> = Vec::with_capacity(width * height);
     let dst_ptr = pixels.as_mut_ptr() as *mut u32;
-    for y in 0..height {
-        let src = base.offset(y as isize * pitch) as *const u32;
-        std::ptr::copy_nonoverlapping(src, row_scratch.as_mut_ptr(), width);
-        let dst = dst_ptr.add(y * width);
+    if use_avx2 {
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            swizzle_bgra_row_avx2(row_scratch.as_ptr(), dst, width);
-            continue;
+        for y in 0..height {
+            let src = base.offset(y as isize * pitch) as *const u32;
+            let dst = dst_ptr.add(y * width);
+            stream_swizzle_wc_bgra_row_avx2(src, dst, width);
         }
-        for x in 0..width {
-            let bgra = *row_scratch.get_unchecked(x);
-            let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);
-            let g = bgra & 0x0000_FF00;
-            *dst.add(x) = rb | g | 0xFF00_0000;
+    } else {
+        if row_scratch.len() < width {
+            row_scratch.resize(width, 0);
+        }
+        for y in 0..height {
+            let src = base.offset(y as isize * pitch) as *const u32;
+            std::ptr::copy_nonoverlapping(src, row_scratch.as_mut_ptr(), width);
+            let dst = dst_ptr.add(y * width);
+            for x in 0..width {
+                let bgra = *row_scratch.get_unchecked(x);
+                let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);
+                let g = bgra & 0x0000_FF00;
+                *dst.add(x) = rb | g | 0xFF00_0000;
+            }
         }
     }
     pixels.set_len(width * height);

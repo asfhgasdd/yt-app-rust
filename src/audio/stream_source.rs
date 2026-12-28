@@ -57,72 +57,56 @@ pub fn prewarm_stream_chunk0(
 
     let cancel = Arc::new(AtomicBool::new(false));
     rt.spawn(async move {
-        let res = fetch_chunk_async(
-            &client,
-            &url,
-            &user_agent,
-            0,
-            chunk_size,
-            known_len.unwrap_or(0),
-            &cancel,
-        )
-        .await;
-        if let Ok((bytes, discovered_total)) = res {
+        let known_u64 = known_len.unwrap_or(0);
+        let tail_idx_opt = if known_u64 > chunk_size {
+            let last = (known_u64 - 1) / chunk_size;
+            if last > 0 { Some(last) } else { None }
+        } else {
+            None
+        };
+
+        // Fetch chunk 0 AND tail chunk (WebM Cues / MP4 moov) CONCURRENTLY in 1 RTT over HTTP/2!
+        let (res0, res_tail) = if let Some(last_idx) = tail_idx_opt {
+            let f0 = fetch_chunk_async(&client, &url, &user_agent, 0, chunk_size, known_u64, &cancel);
+            let ft = fetch_chunk_async(&client, &url, &user_agent, last_idx, chunk_size, known_u64, &cancel);
+            let (r0, rt_res) = tokio::join!(f0, ft);
+            (r0, Some((last_idx, rt_res)))
+        } else {
+            let r0 = fetch_chunk_async(&client, &url, &user_agent, 0, chunk_size, known_u64, &cancel).await;
+            (r0, None)
+        };
+
+        if let Ok((bytes, discovered_total)) = res0 {
             if !bytes.is_empty() {
                 let total_len = discovered_total
                     .or(known_len)
                     .unwrap_or(bytes.len() as u64);
-                // Store chunk 0 IMMEDIATELY so fast clicks (~200ms after hover) already get a 0ms RAM hit!
-                {
-                    let mut cache = prewarm_cache().lock();
-                    while cache.entries.len() >= 6 {
-                        if let Some(oldest) = cache
-                            .entries
-                            .iter()
-                            .min_by_key(|(_, e)| e.fetched_at)
-                            .map(|(k, _)| k.clone())
-                        {
-                            cache.entries.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-                    cache.entries.insert(
-                        url.clone(),
-                        PrewarmedEntry {
-                            chunk0: bytes,
-                            tail_chunk: None,
-                            total_len,
-                            chunk_size,
-                            fetched_at: Instant::now(),
-                        },
-                    );
-                }
-                // Then prewarm the tail chunk (WebM Cues / MP4 moov) over the now-warm HTTP/2 connection
-                // and attach it if the entry hasn't been consumed yet!
-                if total_len > chunk_size {
-                    let last_idx = (total_len - 1) / chunk_size;
-                    if last_idx > 0 {
-                        if let Ok((tail_bytes, _)) = fetch_chunk_async(
-                            &client,
-                            &url,
-                            &user_agent,
-                            last_idx,
-                            chunk_size,
-                            total_len,
-                            &cancel,
-                        )
-                        .await
-                        {
-                            if !tail_bytes.is_empty() {
-                                let mut cache = prewarm_cache().lock();
-                                if let Some(entry) = cache.entries.get_mut(&url) {
-                                    entry.tail_chunk = Some((last_idx, tail_bytes));
-                                }
-                            }
-                        }
+                let tail_chunk = res_tail.and_then(|(idx, r)| {
+                    r.ok().filter(|(b, _)| !b.is_empty()).map(|(b, _)| (idx, b))
+                });
+                let mut cache = prewarm_cache().lock();
+                while cache.entries.len() >= 6 {
+                    if let Some(oldest) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.fetched_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.entries.remove(&oldest);
+                    } else {
+                        break;
                     }
                 }
+                cache.entries.insert(
+                    url.clone(),
+                    PrewarmedEntry {
+                        chunk0: bytes,
+                        tail_chunk,
+                        total_len,
+                        chunk_size,
+                        fetched_at: Instant::now(),
+                    },
+                );
             }
         }
         prewarm_cache().lock().in_flight.remove(&url);
