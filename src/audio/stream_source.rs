@@ -89,9 +89,9 @@ impl HttpRangeMediaSource {
             user_agent,
             known_len,
             cancel,
-            192 * 1024,
-            48,
-            4,
+            128 * 1024,
+            64,
+            6,
         );
         src.spawn_chunk_fetch(0);
         src

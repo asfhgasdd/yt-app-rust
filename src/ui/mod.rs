@@ -213,6 +213,7 @@ struct YtApp {
     watch_cache: std::collections::HashMap<String, WatchPageData>,
     media_cache: std::collections::HashMap<String, (ResolvedStream, VideoStreamBundle, Instant)>,
     media_prefetching: std::collections::HashSet<String>,
+    hover_prefetch: Option<(String, Instant)>,
     selected_related_chip: Option<String>,
 
     channel_loading: bool,
@@ -387,6 +388,7 @@ impl YtApp {
             watch_cache: std::collections::HashMap::new(),
             media_cache: std::collections::HashMap::new(),
             media_prefetching: std::collections::HashSet::new(),
+            hover_prefetch: None,
             selected_related_chip: None,
             channel_loading: false,
             channel_info: None,
@@ -2198,6 +2200,37 @@ impl YtApp {
                     self.open_video(item);
                     self.active_page = NavPage::Shorts;
                 }
+                UiIntent::PrefetchVideo(video_id) => {
+                    let already_fresh = self
+                        .media_cache
+                        .get(&video_id)
+                        .map(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
+                        .unwrap_or(false);
+                    if !already_fresh && !self.media_prefetching.contains(&video_id) {
+                        match &self.hover_prefetch {
+                            Some((cur_id, since)) if cur_id == &video_id => {
+                                if since.elapsed() >= Duration::from_millis(160)
+                                    && self.media_prefetching.len() < 2
+                                    && self.media_prefetching.insert(video_id.clone())
+                                {
+                                    let yt_pre = self.yt.clone();
+                                    let tx_pre = self.async_tx.clone();
+                                    let aq = self.settings.audio_quality;
+                                    self.rt.spawn(async move {
+                                        let result = yt_pre.resolve_media_streams(&video_id, aq).await;
+                                        let _ = tx_pre.send(AsyncMsg::MediaPrefetched {
+                                            video_id,
+                                            result,
+                                        });
+                                    });
+                                }
+                            }
+                            _ => {
+                                self.hover_prefetch = Some((video_id, Instant::now()));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3352,7 +3385,9 @@ impl ApplicationHandler for YtApp {
             }
         }
 
-        let wake = if self.needs_repaint || is_video_active || recently_interacting || egui_due {
+        let wake = if self.video_loading || self.awaiting_video_first_frame.is_some() {
+            Duration::from_millis(2)
+        } else if self.needs_repaint || is_video_active || recently_interacting || egui_due {
             self.display_frame_interval
                 .saturating_sub(elapsed)
                 .max(Duration::from_millis(1))

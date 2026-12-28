@@ -454,7 +454,15 @@ fn video_worker_loop(
                     if gen != generation.load(Ordering::SeqCst) {
                         continue;
                     }
-                    active = None;
+                    // Recycle the warm D3D11 device + VideoProcessor across direct video/Short switches
+                    // (0 ms GPU re-init!), while VideoCmd::Stop still drops everything -> 0 MB idle VRAM.
+                    #[cfg(windows)]
+                    let reusable_ctx = match active.take() {
+                        Some(ActiveBackend::Gpu { decoder, .. }) => Some(decoder.into_reusable()),
+                        _ => None,
+                    };
+                    #[cfg(not(windows))]
+                    let reusable_ctx = ();
                     last_online = Some((gen, candidates.clone(), plan.clone()));
                     let cancel = Arc::clone(&cancel_current.lock());
                     #[cfg(windows)]
@@ -470,6 +478,7 @@ fn video_worker_loop(
                         cancel,
                         start_pos_ms,
                         gp,
+                        reusable_ctx,
                         &generation,
                     ) {
                         Ok((mut backend, stats)) => {
@@ -626,6 +635,10 @@ fn video_worker_loop(
                             let gp = read_gpu_params();
                             #[cfg(not(windows))]
                             let gp = ();
+                            #[cfg(windows)]
+                            let reusable_ctx = None;
+                            #[cfg(not(windows))]
+                            let reusable_ctx = ();
                             if let Ok((mut fresh, stats)) = open_best_online_backend(
                                 gen,
                                 cands,
@@ -635,6 +648,7 @@ fn video_worker_loop(
                                 cancel,
                                 0,
                                 gp,
+                                reusable_ctx,
                                 &generation,
                             ) {
                                 *active_stats.lock() = Some(stats);
@@ -697,6 +711,7 @@ fn video_worker_loop(
                                             cancel,
                                             cur_audio_ms,
                                             gp,
+                                            None,
                                             &generation,
                                         ) {
                                             *active_stats.lock() = Some(stats);
@@ -818,6 +833,8 @@ fn open_best_online_backend(
     start_pos_ms: u64,
     #[cfg(windows)] gp: crate::video_gpu::GpuFrameParams,
     #[cfg(not(windows))] _gp: (),
+    #[cfg(windows)] mut reusable_ctx: Option<crate::video_gpu::ReusableGpuCtx>,
+    #[cfg(not(windows))] _reusable_ctx: (),
     gen_atomic: &Arc<AtomicU64>,
 ) -> Result<(ActiveBackend, ActiveVideoStats), String> {
     let mut last_err = "No video formats available".to_string();
@@ -838,7 +855,7 @@ fn open_best_online_backend(
                 VideoCodec::Vp9 if skip_vp9 => continue,
                 _ => {}
             }
-            match crate::video_gpu::MfGpuDecoder::open_stream(
+            match crate::video_gpu::MfGpuDecoder::open_stream_with_ctx(
                 stream,
                 http,
                 rt,
@@ -846,6 +863,7 @@ fn open_best_online_backend(
                 plan.adapter_index,
                 plan.adapter_vendor,
                 start_pos_ms,
+                reusable_ctx.take(),
             ) {
                 Ok(mut dec) => match dec.read_next_frame(&gp) {
                     Ok(Some(first)) => {
@@ -884,10 +902,17 @@ fn open_best_online_backend(
                             stats,
                         ));
                     }
-                    Ok(None) => last_err = format!("Empty GPU stream for {}", stream.codec.label()),
-                    Err(e) => last_err = format!("GPU {} {}p read: {e}", stream.codec.label(), stream.height),
+                    Ok(None) => {
+                        reusable_ctx = Some(dec.into_reusable());
+                        last_err = format!("Empty GPU stream for {}", stream.codec.label());
+                    }
+                    Err(e) => {
+                        reusable_ctx = Some(dec.into_reusable());
+                        last_err = format!("GPU {} {}p read: {e}", stream.codec.label(), stream.height);
+                    }
                 },
-                Err(e) => {
+                Err((e, returned_ctx)) => {
+                    reusable_ctx = returned_ctx;
                     if e.contains("MFCreateSourceReaderFromByteStream") || e.contains("SetCurrentMediaType") {
                         match stream.codec {
                             VideoCodec::Av1 => {
@@ -1379,6 +1404,7 @@ mod tests {
                 cancel,
                 0,
                 gp,
+                None,
                 &gen,
             )
             .expect("open GPU backend");

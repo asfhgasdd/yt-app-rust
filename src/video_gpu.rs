@@ -183,14 +183,27 @@ pub struct GpuFrameParams {
     pub hdr_mode: HdrMode,
 }
 
+pub struct ReusableGpuCtx {
+    d3d_device: ID3D11Device,
+    d3d_ctx: ID3D11DeviceContext,
+    dxgi_mgr: IMFDXGIDeviceManager,
+    vproc: GpuVideoProcessor,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    row_scratch: Vec<u32>,
+    adapter_index: Option<u32>,
+    vendor: GpuVendor,
+}
+
 pub struct MfGpuDecoder {
     d3d_device: ID3D11Device,
     d3d_ctx: ID3D11DeviceContext,
-    _dxgi_mgr: IMFDXGIDeviceManager,
+    dxgi_mgr: IMFDXGIDeviceManager,
     reader: IMFSourceReader,
     vproc: GpuVideoProcessor,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     row_scratch: Vec<u32>,
+    adapter_index: Option<u32>,
+    vendor: GpuVendor,
     output_is_nv12_or_p010: bool,
     pub is_hdr_stream: bool,
     pub width: u32,
@@ -199,6 +212,22 @@ pub struct MfGpuDecoder {
 }
 
 impl MfGpuDecoder {
+    /// Extract the warm D3D11 device, DXGI manager, VideoProcessor, and staging buffers
+    /// when switching directly to another video/Short (0 ms GPU re-init, while Stop still
+    /// drops everything to keep idle VRAM at 0 MB!).
+    pub fn into_reusable(self) -> ReusableGpuCtx {
+        ReusableGpuCtx {
+            d3d_device: self.d3d_device,
+            d3d_ctx: self.d3d_ctx,
+            dxgi_mgr: self.dxgi_mgr,
+            vproc: self.vproc,
+            staging: self.staging,
+            row_scratch: self.row_scratch,
+            adapter_index: self.adapter_index,
+            vendor: self.vendor,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_stream(
         stream: &ResolvedVideoStream,
@@ -209,16 +238,40 @@ impl MfGpuDecoder {
         vendor: GpuVendor,
         start_pos_ms: u64,
     ) -> Result<Self, String> {
+        Self::open_stream_with_ctx(
+            stream,
+            http,
+            rt,
+            cancel,
+            adapter_index,
+            vendor,
+            start_pos_ms,
+            None,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_stream_with_ctx(
+        stream: &ResolvedVideoStream,
+        http: &reqwest::Client,
+        rt: &tokio::runtime::Handle,
+        cancel: Arc<AtomicBool>,
+        adapter_index: Option<u32>,
+        vendor: GpuVendor,
+        start_pos_ms: u64,
+        mut reusable: Option<ReusableGpuCtx>,
+    ) -> Result<Self, (String, Option<ReusableGpuCtx>)> {
         ensure_mf_started();
         static AV1_MF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
         static H264_MF_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
         if stream.codec == VideoCodec::Av1 && AV1_MF_UNSUPPORTED.load(Ordering::Relaxed) {
-            return Err("AV1 Media Foundation decoder unsupported on this system".to_string());
+            return Err(("AV1 Media Foundation decoder unsupported on this system".to_string(), reusable));
         }
         if stream.codec == VideoCodec::H264 && H264_MF_UNSUPPORTED.load(Ordering::Relaxed) {
-            return Err("H.264 fragmented MP4 Media Foundation stream unsupported on this system".to_string());
+            return Err(("H.264 fragmented MP4 Media Foundation stream unsupported on this system".to_string(), reusable));
         }
-        // Overlap HTTP chunk-0 download with D3D11/DXGI device creation to hide GPU init behind the network RTT!
+        // Overlap HTTP chunk-0 download with D3D11/DXGI device creation (or reuse existing GPU context in 0ms!)
         let pending_src = HttpRangeMediaSource::begin_open_for_video(
             http.clone(),
             rt.clone(),
@@ -234,8 +287,34 @@ impl MfGpuDecoder {
         };
 
         unsafe {
-            let (d3d_device, d3d_ctx, dxgi_mgr) = create_adapter_d3d11(adapter_index)?;
-            let range_src = pending_src.finish_open()?;
+            let matching_ctx = reusable
+                .take()
+                .filter(|c| c.adapter_index == adapter_index && c.vendor == vendor);
+            let ctx = match matching_ctx {
+                Some(c) => c,
+                None => {
+                    let (d3d_device, d3d_ctx, dxgi_mgr) = match create_adapter_d3d11(adapter_index) {
+                        Ok(t) => t,
+                        Err(e) => return Err((e, None)),
+                    };
+                    let vproc = GpuVideoProcessor::new(d3d_device.clone(), d3d_ctx.clone(), vendor);
+                    ReusableGpuCtx {
+                        d3d_device,
+                        d3d_ctx,
+                        dxgi_mgr,
+                        vproc,
+                        staging: None,
+                        row_scratch: Vec::new(),
+                        adapter_index,
+                        vendor,
+                    }
+                }
+            };
+
+            let range_src = match pending_src.finish_open() {
+                Ok(s) => s,
+                Err(e) => return Err((e, Some(ctx))),
+            };
             let total_len = range_src
                 .byte_len()
                 .unwrap_or(stream.content_length.unwrap_or(0));
@@ -245,14 +324,19 @@ impl MfGpuDecoder {
                 total_len,
             }
             .into();
-            let byte_stream = MFCreateMFByteStreamOnStream(&com_stream)
-                .map_err(|e| format!("MFCreateMFByteStreamOnStream failed: {e}"))?;
+            let byte_stream = match MFCreateMFByteStreamOnStream(&com_stream) {
+                Ok(bs) => bs,
+                Err(e) => return Err((format!("MFCreateMFByteStreamOnStream failed: {e}"), Some(ctx))),
+            };
             if let Ok(bs_attrs) = byte_stream.cast::<IMFAttributes>() {
                 let _ = bs_attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(content_type));
                 let _ = bs_attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &HSTRING::from(origin_name));
             }
 
-            let attrs = create_reader_attrs(&dxgi_mgr, true)?;
+            let attrs = match create_reader_attrs(&ctx.dxgi_mgr, true) {
+                Ok(a) => a,
+                Err(e) => return Err((e, Some(ctx))),
+            };
 
             let reader = match MFCreateSourceReaderFromByteStream(&byte_stream, &attrs) {
                 Ok(r) => r,
@@ -261,28 +345,28 @@ impl MfGpuDecoder {
                     let is_catastrophic = first_err.code().0 == 0x8000FFFF_u32 as i32;
                     if stream.codec == VideoCodec::Av1 {
                         AV1_MF_UNSUPPORTED.store(true, Ordering::Relaxed);
-                        return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
+                        return Err((format!("MFCreateSourceReaderFromByteStream failed: {first_err}"), Some(ctx)));
                     }
                     if is_catastrophic {
                         if stream.codec == VideoCodec::H264 {
                             H264_MF_UNSUPPORTED.store(true, Ordering::Relaxed);
                         }
-                        return Err(format!("MFCreateSourceReaderFromByteStream failed: {first_err}"));
+                        return Err((format!("MFCreateSourceReaderFromByteStream failed: {first_err}"), Some(ctx)));
                     }
-                    // Some streams fail with ADVANCED_VIDEO_PROCESSING on SourceReader;
-                    // retry with pure DXVA hardware decode (NV12/P010) and let our own GpuVideoProcessor convert!
-                    let plain_attrs = create_reader_attrs(&dxgi_mgr, false)?;
-                    MFCreateSourceReaderFromByteStream(&byte_stream, &plain_attrs)
-                        .map_err(|e| format!("MFCreateSourceReaderFromByteStream failed: {e}"))?
+                    let plain_attrs = match create_reader_attrs(&ctx.dxgi_mgr, false) {
+                        Ok(a) => a,
+                        Err(e) => return Err((e, Some(ctx))),
+                    };
+                    match MFCreateSourceReaderFromByteStream(&byte_stream, &plain_attrs) {
+                        Ok(r) => r,
+                        Err(e) => return Err((format!("MFCreateSourceReaderFromByteStream failed: {e}"), Some(ctx))),
+                    }
                 }
             };
 
-            Self::finish_open(
-                d3d_device,
-                d3d_ctx,
-                dxgi_mgr,
+            Self::finish_open_with_ctx(
+                ctx,
                 reader,
-                vendor,
                 stream.width,
                 stream.height,
                 stream.is_hdr,
@@ -304,36 +388,35 @@ impl MfGpuDecoder {
             let hpath = HSTRING::from(path.to_string_lossy().as_ref());
             let reader = MFCreateSourceReaderFromURL(&hpath, &attrs)
                 .map_err(|e| format!("MFCreateSourceReaderFromURL(file) failed: {e}"))?;
-            Self::finish_open(
+            let vproc = GpuVideoProcessor::new(d3d_device.clone(), d3d_ctx.clone(), vendor);
+            let ctx = ReusableGpuCtx {
                 d3d_device,
                 d3d_ctx,
                 dxgi_mgr,
-                reader,
+                vproc,
+                staging: None,
+                row_scratch: Vec::new(),
+                adapter_index,
                 vendor,
-                1920,
-                1080,
-                false,
-                start_pos_ms,
-            )
+            };
+            Self::finish_open_with_ctx(ctx, reader, 1920, 1080, false, start_pos_ms)
+                .map_err(|(e, _)| e)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn finish_open(
-        d3d_device: ID3D11Device,
-        d3d_ctx: ID3D11DeviceContext,
-        dxgi_mgr: IMFDXGIDeviceManager,
+    unsafe fn finish_open_with_ctx(
+        ctx: ReusableGpuCtx,
         reader: IMFSourceReader,
-        vendor: GpuVendor,
         fallback_w: u32,
         fallback_h: u32,
         is_hdr_stream: bool,
         start_pos_ms: u64,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, (String, Option<ReusableGpuCtx>)> {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-        reader
-            .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
-            .map_err(|e| format!("SetStreamSelection(video) failed: {e}"))?;
+        if let Err(e) = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true) {
+            return Err((format!("SetStreamSelection(video) failed: {e}"), Some(ctx)));
+        }
 
         // Prefer native GPU DXVA formats (P010 for 10-bit HDR10, NV12 for 8-bit SDR) so our
         // D3D11 VideoProcessor handles NVIDIA VSR / Intel VSR / RTX HDR / FidelityFX CAS in hardware!
@@ -359,20 +442,21 @@ impl MfGpuDecoder {
             }
         }
         if !negotiated {
-            return Err("Could not negotiate GPU NV12/P010/RGB32 output media type".to_string());
+            return Err(("Could not negotiate GPU NV12/P010/RGB32 output media type".to_string(), Some(ctx)));
         }
 
         let (width, height) = read_frame_size(&reader).unwrap_or((fallback_w, fallback_h));
-        let vproc = GpuVideoProcessor::new(d3d_device.clone(), d3d_ctx.clone(), vendor);
 
         let mut dec = Self {
-            d3d_device,
-            d3d_ctx,
-            _dxgi_mgr: dxgi_mgr,
+            d3d_device: ctx.d3d_device,
+            d3d_ctx: ctx.d3d_ctx,
+            dxgi_mgr: ctx.dxgi_mgr,
             reader,
-            vproc,
-            staging: None,
-            row_scratch: Vec::new(),
+            vproc: ctx.vproc,
+            staging: ctx.staging,
+            row_scratch: ctx.row_scratch,
+            adapter_index: ctx.adapter_index,
+            vendor: ctx.vendor,
             output_is_nv12_or_p010,
             is_hdr_stream,
             width,
@@ -671,6 +755,31 @@ fn compute_gpu_output_size(
     (out_w.max(64), out_h.max(36))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_bgra_row_avx2(src: *const u32, dst: *mut u32, width: usize) {
+    use std::arch::x86_64::*;
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let mut x = 0usize;
+    while x + 8 <= width {
+        let v = _mm256_loadu_si256(src.add(x) as *const __m256i);
+        let rgba = _mm256_or_si256(_mm256_shuffle_epi8(v, shuf), alpha);
+        _mm256_storeu_si256(dst.add(x) as *mut __m256i, rgba);
+        x += 8;
+    }
+    while x < width {
+        let bgra = *src.add(x);
+        let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);
+        let g = bgra & 0x0000_FF00;
+        *dst.add(x) = rb | g | 0xFF00_0000;
+        x += 1;
+    }
+}
+
 unsafe fn bgra_to_color_image(
     base: *const u8,
     pitch: isize,
@@ -681,12 +790,19 @@ unsafe fn bgra_to_color_image(
     if row_scratch.len() < width {
         row_scratch.resize(width, 0);
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let mut pixels: Vec<Color32> = Vec::with_capacity(width * height);
     let dst_ptr = pixels.as_mut_ptr() as *mut u32;
     for y in 0..height {
         let src = base.offset(y as isize * pitch) as *const u32;
         std::ptr::copy_nonoverlapping(src, row_scratch.as_mut_ptr(), width);
         let dst = dst_ptr.add(y * width);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            swizzle_bgra_row_avx2(row_scratch.as_ptr(), dst, width);
+            continue;
+        }
         for x in 0..width {
             let bgra = *row_scratch.get_unchecked(x);
             let rb = ((bgra & 0x00FF_0000) >> 16) | ((bgra & 0x0000_00FF) << 16);

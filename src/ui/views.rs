@@ -136,6 +136,7 @@ pub enum UiIntent {
     PipSettingsChanged,
     HardwarePlanChanged,
     ShortsStep(i32),
+    PrefetchVideo(String),
 }
 
 pub struct ViewCtx<'a> {
@@ -324,6 +325,9 @@ pub fn render_video_card(
                 );
             }
 
+            if thumb_resp.hovered() {
+                intents.push(UiIntent::PrefetchVideo(item.video_id.clone()));
+            }
             if thumb_resp.clicked() {
                 intents.push(UiIntent::OpenVideo(item.clone()));
             }

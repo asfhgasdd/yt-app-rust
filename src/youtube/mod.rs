@@ -1406,6 +1406,7 @@ mod live_audit_tests {
                 cas_sharpness: 0.4,
                 hdr_mode: plan.effective_hdr,
             };
+            let mut first_dec = None;
             let t_vid_total = std::time::Instant::now();
             for (idx, s) in cands.iter().take(6).enumerate() {
                 let t_c = std::time::Instant::now();
@@ -1431,6 +1432,7 @@ mod live_audit_tests {
                             t_f1.elapsed().as_millis(),
                             f1.is_ok()
                         );
+                        first_dec = Some(dec);
                         break;
                     }
                     Err(e) => {
@@ -1449,17 +1451,18 @@ mod live_audit_tests {
                 t_vid_total.elapsed().as_millis()
             );
 
-            // Compare warm 2nd open: VP9 vs H.264
+            // Compare recycled-D3D11 switch (Shorts swipe / Related click / Autoplay Next!)
             if let Some(vp9) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::Vp9 && s.height == 1080) {
+                let reusable = first_dec.take().map(|d| d.into_reusable());
                 let t2 = std::time::Instant::now();
-                let mut dec2 = crate::video_gpu::MfGpuDecoder::open_stream(
+                let mut dec2 = crate::video_gpu::MfGpuDecoder::open_stream_with_ctx(
                     vp9, yt.http_client(), &tokio::runtime::Handle::current(),
-                    cancel.clone(), plan.adapter_index, plan.adapter_vendor, 0,
-                ).expect("warm vp9 failed");
+                    cancel.clone(), plan.adapter_index, plan.adapter_vendor, 0, reusable,
+                ).map_err(|(e, _)| e).expect("recycled vp9 failed");
                 let open2 = t2.elapsed().as_millis();
                 let tf2 = std::time::Instant::now();
-                let _ = dec2.read_next_frame(&gp).expect("warm vp9 f1");
-                println!("[PROFILE] WARM VP9 1080p: open={} ms, first_frame={} ms", open2, tf2.elapsed().as_millis());
+                let _ = dec2.read_next_frame(&gp).expect("recycled vp9 f1");
+                println!("[PROFILE] RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open2, tf2.elapsed().as_millis(), t2.elapsed().as_millis());
             }
             if let Some(h264) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::H264 && s.height == 1080) {
                 let t3 = std::time::Instant::now();
