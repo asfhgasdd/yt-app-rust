@@ -3359,17 +3359,20 @@ impl YtApp {
                             .show(ui, |ui| {
                                 ui.set_min_size(vec2(216.0, screen.height() - 16.0));
                                 ui.set_max_size(vec2(216.0, screen.height() - 16.0));
-                                ui.horizontal_centered(|ui| {
-                                    ui.set_height(40.0);
-                                    if icon_button(ui, Icon::Menu, 18.0, 38.0, TEXT_PRIMARY, Color32::WHITE, "Close guide").clicked() {
-                                        self.watch_drawer_open = false;
-                                    }
-                                    ui.add_space(6.0);
-                                    if draw_youtube_logo(ui).clicked() {
-                                        self.watch_drawer_open = false;
-                                        intents.push(UiIntent::GoToPage(NavPage::Home));
-                                    }
-                                });
+                                ui.allocate_ui_with_layout(
+                                    vec2(216.0, 40.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(ui, Icon::Menu, 18.0, 38.0, TEXT_PRIMARY, Color32::WHITE, "Close guide").clicked() {
+                                            self.watch_drawer_open = false;
+                                        }
+                                        ui.add_space(6.0);
+                                        if draw_youtube_logo(ui).clicked() {
+                                            self.watch_drawer_open = false;
+                                            intents.push(UiIntent::GoToPage(NavPage::Home));
+                                        }
+                                    },
+                                );
                                 ui.add_space(8.0);
                                 render_sidebar_contents(
                                     ui,
