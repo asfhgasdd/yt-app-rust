@@ -7,11 +7,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
-pub const AUDIO_CHUNK_SIZE: u64 = 128 * 1024;
-pub const VIDEO_CHUNK_SIZE: u64 = 128 * 1024;
-const CHUNK_SIZE: u64 = AUDIO_CHUNK_SIZE; // 128 KB (~8s of 128 kbps audio -> fast initial startup)
-const MAX_CACHED_CHUNKS: usize = 32; // Hard cap: 4 MB RAM max per active stream
-const PREFETCH_AHEAD: u64 = 3; // Keep next 3 chunks (~24s) prefetched over warm H2 connection
+pub const AUDIO_CHUNK_SIZE: u64 = 64 * 1024;
+pub const VIDEO_CHUNK_SIZE: u64 = 64 * 1024;
+const CHUNK_SIZE: u64 = AUDIO_CHUNK_SIZE; // 64 KB (~4s of 128 kbps audio -> ultra-fast startup)
+const MAX_CACHED_CHUNKS: usize = 64; // Hard cap: 4 MB RAM max per active stream
+const PREFETCH_AHEAD: u64 = 6; // Keep next 6 chunks (~24s) prefetched over warm H2 connection
 
 struct PrewarmedEntry {
     chunk0: Vec<u8>,
@@ -203,12 +203,23 @@ impl HttpRangeMediaSource {
             known_len,
             cancel,
             VIDEO_CHUNK_SIZE,
-            64,
-            6,
+            128,
+            10,
         );
-        // Only spawn network chunk 0 if not already prewarmed in RAM!
-        if !src.store.0.lock().chunks.contains_key(&0) {
+        // Spawn chunk 0 AND tail chunk (WebM Cues / MP4 moov) concurrently over HTTP/2
+        // if not already prewarmed in RAM, so MF container open completes in 1 single RTT!
+        let (has_0, total_len) = {
+            let st = src.store.0.lock();
+            (st.chunks.contains_key(&0), st.total_len)
+        };
+        if !has_0 {
             src.spawn_chunk_fetch(0);
+        }
+        if total_len > VIDEO_CHUNK_SIZE {
+            let last_idx = (total_len - 1) / VIDEO_CHUNK_SIZE;
+            if last_idx > 0 && !src.store.0.lock().chunks.contains_key(&last_idx) {
+                src.spawn_chunk_fetch(last_idx);
+            }
         }
         src
     }

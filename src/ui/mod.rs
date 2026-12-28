@@ -710,7 +710,8 @@ impl YtApp {
         }
 
         // Resolve online audio + ALL video streams (up to 8K/4K/1080p Premium/HDR/AV1)
-        // Use warm media_cache (< 20 min old) for instant 0ms startup on prefetched Shorts / re-opened videos!
+        // On warm media_cache hit (< 20 min old), start audio + video SYNCHRONOUSLY on this exact
+        // click frame (0 ms channel/frame bounce)!
         self.media_req_counter += 1;
         let req_id = self.media_req_counter;
         let cached_media = self
@@ -718,12 +719,33 @@ impl YtApp {
             .get(&vid_id)
             .filter(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20 * 60))
             .map(|(a, b, _)| (a.clone(), b.clone()));
-        if let Some(pair) = cached_media {
-            let _ = self.async_tx.send(AsyncMsg::MediaResolved {
-                req_id,
-                video: video.clone(),
-                resume_secs: None,
-                result: Ok(pair),
+        if let Some((audio_stream, vbundle)) = cached_media {
+            let has_video_stream = !vbundle.streams.is_empty();
+            let gen = self.audio.load_and_play(
+                AudioSourceSpec::HttpStream {
+                    url: audio_stream.url,
+                    user_agent: audio_stream.user_agent,
+                    extension: audio_stream.extension,
+                    content_length: audio_stream.content_length,
+                    duration_ms: audio_stream.duration_ms,
+                    loudness_db: audio_stream.loudness_db,
+                },
+                !has_video_stream,
+            );
+            self.current_generation = gen;
+            self.video_bundle = Some(vbundle);
+            if has_video_stream {
+                self.awaiting_video_first_frame = Some(Instant::now());
+                self.start_video_from_current_bundle();
+            } else {
+                self.video_loading = false;
+            }
+            self.discord.update(PresenceUpdate {
+                video: Some(video.clone()),
+                is_playing: true,
+                position_secs: 0.0,
+                duration_secs: audio_stream.duration_ms.unwrap_or(0) as f64 / 1000.0,
+                show_buttons: true,
             });
         } else {
             let yt = self.yt.clone();
@@ -2547,7 +2569,7 @@ impl YtApp {
                     if !already_fresh && !self.media_prefetching.contains(&video_id) {
                         match &self.hover_prefetch {
                             Some((cur_id, since)) if cur_id == &video_id => {
-                                if since.elapsed() >= Duration::from_millis(160)
+                                if since.elapsed() >= Duration::from_millis(80)
                                     && self.media_prefetching.len() < 2
                                     && self.media_prefetching.insert(video_id.clone())
                                 {

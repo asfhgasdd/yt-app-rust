@@ -421,8 +421,38 @@ fn video_worker_loop(
         hdr_mode: hdr_from_u8(hdr_mode_u8.load(Ordering::Relaxed)),
     };
 
+    #[cfg(windows)]
+    let mut standby_gpu_ctx: Option<(crate::video_gpu::ReusableGpuCtx, Instant)> = None;
+
     loop {
         let cmd_opt = if active.is_none() {
+            #[cfg(windows)]
+            if let Some((_, stashed_at)) = standby_gpu_ctx.as_ref() {
+                let rem = Duration::from_secs(30).saturating_sub(stashed_at.elapsed());
+                if rem.is_zero() {
+                    // Auto-release standby GPU context after 30s idle -> 0 MB VRAM!
+                    standby_gpu_ctx = None;
+                    match cmd_rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                } else {
+                    match cmd_rx.recv_timeout(rem) {
+                        Ok(c) => Some(c),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            standby_gpu_ctx = None;
+                            continue;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                }
+            }
+            #[cfg(not(windows))]
             match cmd_rx.recv() {
                 Ok(c) => Some(c),
                 Err(_) => break,
@@ -435,8 +465,18 @@ fn video_worker_loop(
             match cmd {
                 VideoCmd::Shutdown => break,
                 VideoCmd::Stop { generation: stop_gen } => {
-                    // Drops D3D11 + Media Foundation -> 0 MB VRAM immediately!
-                    active = None;
+                    // Stash warm D3D11/VideoProcessor context for up to 30s so returning to Home
+                    // and clicking the next video opens with 0 ms GPU init (auto-drops to 0 MB VRAM after 30s!).
+                    #[cfg(windows)]
+                    if let Some(ActiveBackend::Gpu { decoder, .. }) = active.take() {
+                        standby_gpu_ctx = Some((decoder.into_reusable(), Instant::now()));
+                    } else {
+                        active = None;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        active = None;
+                    }
                     last_online = None;
                     *active_stats.lock() = None;
                     // Only clear active_flag if no newer StartOnline/StartLocal has superseded this Stop!
@@ -454,12 +494,14 @@ fn video_worker_loop(
                     if gen != generation.load(Ordering::SeqCst) {
                         continue;
                     }
-                    // Recycle the warm D3D11 device + VideoProcessor across direct video/Short switches
-                    // (0 ms GPU re-init!), while VideoCmd::Stop still drops everything -> 0 MB idle VRAM.
+                    // Recycle the warm D3D11 device + VideoProcessor across video/Short switches OR from 30s standby!
                     #[cfg(windows)]
                     let reusable_ctx = match active.take() {
-                        Some(ActiveBackend::Gpu { decoder, .. }) => Some(decoder.into_reusable()),
-                        _ => None,
+                        Some(ActiveBackend::Gpu { decoder, .. }) => {
+                            standby_gpu_ctx = None;
+                            Some(decoder.into_reusable())
+                        }
+                        _ => standby_gpu_ctx.take().map(|(c, _)| c),
                     };
                     #[cfg(not(windows))]
                     let reusable_ctx = ();

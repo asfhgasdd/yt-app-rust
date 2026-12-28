@@ -333,7 +333,10 @@ impl MfGpuDecoder {
                 let _ = bs_attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &HSTRING::from(origin_name));
             }
 
-            let attrs = match create_reader_attrs(&ctx.dxgi_mgr, true) {
+            // Use pure DXVA hardware decode (enable_adv_vp = false) FIRST — avoids instantiating
+            // Media Foundation's slow internal VideoProcessor MFT since our own GpuVideoProcessor
+            // handles NV12/P010 -> BGRA, VSR, CAS, and HDR10 on GPU!
+            let attrs = match create_reader_attrs(&ctx.dxgi_mgr, false) {
                 Ok(a) => a,
                 Err(e) => return Err((e, Some(ctx))),
             };
@@ -353,11 +356,11 @@ impl MfGpuDecoder {
                         }
                         return Err((format!("MFCreateSourceReaderFromByteStream failed: {first_err}"), Some(ctx)));
                     }
-                    let plain_attrs = match create_reader_attrs(&ctx.dxgi_mgr, false) {
+                    let adv_attrs = match create_reader_attrs(&ctx.dxgi_mgr, true) {
                         Ok(a) => a,
                         Err(e) => return Err((e, Some(ctx))),
                     };
-                    match MFCreateSourceReaderFromByteStream(&byte_stream, &plain_attrs) {
+                    match MFCreateSourceReaderFromByteStream(&byte_stream, &adv_attrs) {
                         Ok(r) => r,
                         Err(e) => return Err((format!("MFCreateSourceReaderFromByteStream failed: {e}"), Some(ctx))),
                     }
