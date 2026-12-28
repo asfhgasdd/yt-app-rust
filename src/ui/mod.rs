@@ -547,11 +547,17 @@ impl YtApp {
 
     fn open_video(&mut self, video: VideoItem) {
         let vid_id = video.video_id.clone();
-        // Record in Watch History
-        self.settings.watch_history.retain(|v| v.video_id != vid_id);
-        self.settings.watch_history.insert(0, video.clone());
-        self.settings.watch_history.truncate(100);
-        self.save_settings();
+        // Record in Watch History (unless user paused watch history on the History page!)
+        let history_paused = self
+            .egui_ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::new("yt_history_paused")))
+            .unwrap_or(false);
+        if !history_paused {
+            self.settings.watch_history.retain(|v| v.video_id != vid_id);
+            self.settings.watch_history.insert(0, video.clone());
+            self.settings.watch_history.truncate(100);
+            self.save_settings();
+        }
 
         self.current_video = Some(video.clone());
         self.audio.set_looping(video.is_short);
@@ -1008,8 +1014,8 @@ impl YtApp {
     }
 
     fn poll_background_events(&mut self) {
-        // 1. Live gaming detection every 2 seconds (switches decode plan cleanly without hurting game FPS!)
-        if self.last_game_check.elapsed() >= Duration::from_secs(2) {
+        // 1. Live gaming detection every 4 seconds (avoids restarting video on brief alt-tabs!)
+        if self.last_game_check.elapsed() >= Duration::from_secs(4) {
             self.last_game_check = Instant::now();
             let gaming_now = detect_active_game();
             if gaming_now != self.is_gaming {
@@ -1758,7 +1764,12 @@ impl YtApp {
                 UiIntent::LoadMoreHome => self.load_more_home(),
                 UiIntent::LoadMoreSearch => self.load_more_search(),
                 UiIntent::RunSearch { query, filter } => self.run_search(query, filter),
-                UiIntent::TogglePlayPause => self.audio.toggle_play_pause(),
+                UiIntent::TogglePlayPause => {
+                    // Never break the synchronized A/V startup gate by starting audio before video frame #1!
+                    if self.awaiting_video_first_frame.is_none() {
+                        self.audio.toggle_play_pause();
+                    }
+                }
                 UiIntent::ToggleAutoplay => {
                     self.settings.autoplay_next = !self.settings.autoplay_next;
                     self.save_settings();
@@ -3030,9 +3041,11 @@ impl ApplicationHandler for YtApp {
                     if let PhysicalKey::Code(code) = kev.physical_key {
                         match code {
                             KeyCode::Space | KeyCode::KeyK => {
-                                let was_playing = self.audio.is_playing();
-                                self.audio.toggle_play_pause();
-                                self.show_osd(if was_playing { "Paused" } else { "Playing" });
+                                if self.awaiting_video_first_frame.is_none() {
+                                    let was_playing = self.audio.is_playing();
+                                    self.audio.toggle_play_pause();
+                                    self.show_osd(if was_playing { "Paused" } else { "Playing" });
+                                }
                             }
                             KeyCode::KeyJ => {
                                 self.handle_keybind_action(KeybindAction::SeekBackward);

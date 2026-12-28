@@ -1,6 +1,6 @@
 [package]
 name = "yt-rust"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Ultra-lightweight 100% pure-Rust YouTube desktop app with 1:1 website UI/UX, 8K/4K/1080p Premium AV1/VP9/H.264 GPU decode, NVIDIA VSR & HDR, FidelityFX CAS upscaling, Intel E-core / AMD X3D / iGPU gaming-aware optimizer, and best-in-class Picture-in-Picture"
 

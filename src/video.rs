@@ -192,7 +192,8 @@ impl VideoEngine {
         }
         *self.latest_frame.lock() = None;
         *self.active_stats.lock() = None;
-        self.texture = None;
+        // Keep existing `self.texture` on screen during seamless restarts (quality/fullscreen/PiP/adapter switch)
+        // so video NEVER flashes back to the static thumbnail! (`stop()` clears `self.texture` on new videos.)
         self.uploaded_seq = 0;
         self.active.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(VideoCmd::StartOnline {
@@ -218,7 +219,8 @@ impl VideoEngine {
         }
         *self.latest_frame.lock() = None;
         *self.active_stats.lock() = None;
-        self.texture = None;
+        // Keep existing `self.texture` on screen during seamless restarts (quality/fullscreen/PiP/adapter switch)
+        // so video NEVER flashes back to the static thumbnail! (`stop()` clears `self.texture` on new videos.)
         self.uploaded_seq = 0;
         self.active.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(VideoCmd::StartLocal {
@@ -403,6 +405,8 @@ fn video_worker_loop(
     let mut active: Option<ActiveBackend> = None;
     let mut last_online: Option<(u64, Vec<ResolvedVideoStream>, ActiveDecodePlan)> = None;
     let mut last_seek_at = Instant::now() - Duration::from_secs(5);
+    let mut last_published_at = Instant::now();
+    let mut consecutive_read_errors: u32 = 0;
 
     #[cfg(windows)]
     let read_gpu_params = || crate::video_gpu::GpuFrameParams {
@@ -579,9 +583,16 @@ fn video_worker_loop(
 
         let looped_wrap = cur_audio_ms < 600 && backend.last_pts_ms() > 800;
         let backward_seek = cur_audio_ms + 280 < backend.last_pts_ms();
-        let forward_jump = cur_audio_ms > backend.last_pts_ms() + 1_400;
-        if looped_wrap || ((backward_seek || forward_jump) && last_seek_at.elapsed() >= Duration::from_millis(350)) {
+        // YouTube DASH GOPs are ~5.12s: only trigger a forward seek on a genuine >6.5s user jump
+        // (with a 2.5s cooldown) so seeking to a 5s keyframe NEVER traps the decoder in an infinite
+        // seek-to-keyframe freeze loop while audio continues!
+        let forward_jump = cur_audio_ms > backend.last_pts_ms() + 6_500;
+        let should_seek = looped_wrap
+            || (backward_seek && last_seek_at.elapsed() >= Duration::from_millis(350))
+            || (forward_jump && last_seek_at.elapsed() >= Duration::from_millis(2_500));
+        if should_seek {
             last_seek_at = Instant::now();
+            consecutive_read_errors = 0;
             let seeked = seek_backend(backend, cur_audio_ms);
             if looped_wrap {
                 if seeked {
@@ -658,13 +669,52 @@ fn video_worker_loop(
                 if queued_frame.is_none() && !decoder.eof {
                     let gp = read_gpu_params();
                     match decoder.read_next_frame(&gp) {
-                        Ok(Some(f)) => *queued_frame = Some(f),
+                        Ok(Some(f)) => {
+                            consecutive_read_errors = 0;
+                            *queued_frame = Some(f);
+                        }
                         Ok(None) => {
                             thread::sleep(Duration::from_millis(20));
                             continue;
                         }
                         Err(e) => {
-                            log::warn!("GPU frame read error: {e}");
+                            consecutive_read_errors += 1;
+                            log::warn!("GPU frame read error ({consecutive_read_errors}): {e}");
+                            if consecutive_read_errors >= 5 {
+                                consecutive_read_errors = 0;
+                                if let Some((gen, ref cands, ref plan)) = last_online {
+                                    if gen == generation.load(Ordering::SeqCst) {
+                                        let cancel = Arc::clone(&cancel_current.lock());
+                                        if let Ok((mut fresh, stats)) = open_best_online_backend(
+                                            gen,
+                                            cands,
+                                            plan,
+                                            &http,
+                                            &rt,
+                                            cancel,
+                                            cur_audio_ms,
+                                            gp,
+                                            &generation,
+                                        ) {
+                                            *active_stats.lock() = Some(stats);
+                                            publish_initial(
+                                                &mut fresh,
+                                                &latest_frame,
+                                                &active_stats,
+                                                &target_w,
+                                                &target_h,
+                                                &upscale_mode_u8,
+                                                &vsr_strength,
+                                                &cas_sharpness_bits,
+                                                &hdr_mode_u8,
+                                            );
+                                            *backend = fresh;
+                                            last_published_at = Instant::now();
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                             thread::sleep(Duration::from_millis(25));
                             continue;
                         }
@@ -682,10 +732,16 @@ fn video_worker_loop(
                 }
                 let frame = queued_frame.take().unwrap();
                 *last_pts_ms = frame.pts_ms;
-                if now_audio_ms > frame.pts_ms + 90 && !decoder.eof {
+                // Drop late frames to catch up, but ALWAYS publish at least every 140ms so video
+                // never appears frozen during a keyframe catch-up!
+                if now_audio_ms > frame.pts_ms + 90
+                    && !decoder.eof
+                    && last_published_at.elapsed() < Duration::from_millis(140)
+                {
                     *dropped_frames += 1;
                     continue;
                 }
+                last_published_at = Instant::now();
                 *frame_seq += 1;
                 *fps_window_count += 1;
                 let ow = frame.image.size[0] as u32;

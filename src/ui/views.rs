@@ -655,9 +655,9 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
             }
 
             // Subtract 14px for scrollbar gutter so rightmost column & 3-dot menus NEVER clip!
-            // 375px divisor gives YouTube's authentic spacious 3-column desktop grid at 1440-1536px!
+            // 355px divisor gives YouTube's authentic 3-column desktop grid at 1440px and 4 columns at 1920px!
             let avail = (ui.available_width() - 14.0).max(320.0);
-            let cols = ((avail / 375.0).floor() as usize).clamp(1, 4);
+            let cols = ((avail / 355.0).floor() as usize).clamp(1, 4);
             let gap = 16.0_f32;
             let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(240.0);
 
@@ -4491,8 +4491,10 @@ pub fn render_video_grid_page(
     images: &mut ImageCache,
     intents: &mut Vec<UiIntent>,
 ) {
-    ui.label(RichText::new(title).size(24.0).strong().color(TEXT_PRIMARY));
-    ui.add_space(14.0);
+    if !title.is_empty() {
+        ui.label(RichText::new(title).size(24.0).strong().color(TEXT_PRIMARY));
+        ui.add_space(14.0);
+    }
     ScrollArea::vertical()
         .id_salt(("yt_grid", title))
         .drag_to_scroll(false)
@@ -4631,15 +4633,21 @@ pub fn render_history_page(
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
                                         ui.horizontal(|ui| {
-                                            let title_w = (text_w - 58.0).max(100.0);
-                                            ui.allocate_ui(vec2(title_w, 42.0), |ui| {
-                                                if ui
-                                                    .add(egui::Label::new(RichText::new(clamp_two_lines(&item.title, 78)).size(16.0).color(TEXT_PRIMARY)).wrap().sense(Sense::click()))
-                                                    .clicked()
-                                                {
-                                                    intents.push(UiIntent::OpenVideo(item.clone()));
-                                                }
-                                            });
+                                            let title_w = (text_w - 64.0).max(100.0);
+                                            ui.allocate_ui_with_layout(
+                                                vec2(title_w, 42.0),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.set_min_width(title_w);
+                                                    ui.set_max_width(title_w);
+                                                    if ui
+                                                        .add(egui::Label::new(RichText::new(clamp_two_lines(&item.title, 78)).size(16.0).color(TEXT_PRIMARY)).wrap().sense(Sense::click()))
+                                                        .clicked()
+                                                    {
+                                                        intents.push(UiIntent::OpenVideo(item.clone()));
+                                                    }
+                                                },
+                                            );
                                             if icon_button(ui, Icon::Close, 14.0, 28.0, TEXT_SECONDARY, Color32::WHITE, "Remove from watch history")
                                                 .clicked()
                                             {
@@ -4763,67 +4771,73 @@ pub fn render_playlist_collection_page(
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
         // Left sticky vertical gradient playlist hero card (1:1 with youtube.com!)
-        Frame::new()
-            .fill(Color32::from_rgb(38, 34, 46))
-            .corner_radius(CornerRadius::same(16))
-            .inner_margin(Margin::same(22))
-            .show(ui, |ui| {
-                ui.set_width(left_w - 44.0);
-                ui.set_min_height((ui.available_height() - 48.0).max(400.0));
-                let cov_w = left_w - 44.0;
-                let cov_h = (cov_w * 9.0 / 16.0).round();
-                let hero_thumb = items.first().and_then(|v| v.thumbnail_url.as_deref());
-                let tex = images.get_or_load_wide(None, hero_thumb);
-                let tr = draw_thumb(ui, tex.as_ref(), vec2(cov_w, cov_h), 12);
-                if tr.clicked() && !items.is_empty() {
-                    intents.push(UiIntent::PlayPlaylist {
-                        videos: items.to_vec(),
-                        start_index: 0,
-                    });
-                }
-                ui.add_space(16.0);
-                ui.label(RichText::new(title).size(26.0).strong().color(Color32::WHITE));
-                ui.add_space(10.0);
-                ui.label(RichText::new(owner_name).size(13.5).strong().color(Color32::WHITE));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("{} videos  •  No views  •  Updated today", items.len()))
-                        .size(12.0)
-                        .color(Color32::from_rgb(200, 200, 210)),
-                );
-                ui.add_space(18.0);
-                let btn_w = (cov_w - 10.0) * 0.5;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let play_btn = egui::Button::new(RichText::new("▶  Play all").size(13.5).strong().color(Color32::BLACK))
-                        .fill(Color32::WHITE)
-                        .corner_radius(CornerRadius::same(18))
-                        .min_size(vec2(btn_w, 36.0));
-                    if ui.add_enabled(!items.is_empty(), play_btn).clicked() {
-                        intents.push(UiIntent::PlayPlaylist {
-                            videos: items.to_vec(),
-                            start_index: 0,
-                        });
-                    }
-                    let shuf_btn = egui::Button::new(RichText::new("Shuffle").size(13.5).strong().color(Color32::WHITE))
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28))
-                        .corner_radius(CornerRadius::same(18))
-                        .min_size(vec2(btn_w, 36.0));
-                    if ui.add_enabled(!items.is_empty(), shuf_btn).clicked() {
-                        let mut sh = items.to_vec();
-                        let n = sh.len();
-                        let seed = ui.ctx().input(|i| (i.time * 1000.0) as usize);
-                        for i in (1..n).rev() {
-                            let j = (seed.wrapping_mul(31).wrapping_add(i * 17)) % (i + 1);
-                            sh.swap(i, j);
+        ui.allocate_ui_with_layout(
+            vec2(left_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(38, 34, 46))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        let cov_w = (left_w - 44.0).max(200.0);
+                        ui.set_width(cov_w);
+                        ui.set_min_height((ui.available_height() - 48.0).max(400.0));
+                        let cov_h = (cov_w * 9.0 / 16.0).round();
+                        let hero_thumb = items.first().and_then(|v| v.thumbnail_url.as_deref());
+                        let tex = images.get_or_load_wide(None, hero_thumb);
+                        let tr = draw_thumb(ui, tex.as_ref(), vec2(cov_w, cov_h), 12);
+                        if tr.clicked() && !items.is_empty() {
+                            intents.push(UiIntent::PlayPlaylist {
+                                videos: items.to_vec(),
+                                start_index: 0,
+                            });
                         }
-                        intents.push(UiIntent::PlayPlaylist {
-                            videos: sh,
-                            start_index: 0,
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(title).size(26.0).strong().color(Color32::WHITE));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(owner_name).size(13.5).strong().color(Color32::WHITE));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{} videos  •  No views  •  Updated today", items.len()))
+                                .size(12.0)
+                                .color(Color32::from_rgb(200, 200, 210)),
+                        );
+                        ui.add_space(18.0);
+                        let btn_w = (cov_w - 10.0) * 0.5;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let play_btn = egui::Button::new(RichText::new("▶  Play all").size(13.5).strong().color(Color32::BLACK))
+                                .fill(Color32::WHITE)
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(vec2(btn_w, 36.0));
+                            if ui.add_enabled(!items.is_empty(), play_btn).clicked() {
+                                intents.push(UiIntent::PlayPlaylist {
+                                    videos: items.to_vec(),
+                                    start_index: 0,
+                                });
+                            }
+                            let shuf_btn = egui::Button::new(RichText::new("Shuffle").size(13.5).strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28))
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(vec2(btn_w, 36.0));
+                            if ui.add_enabled(!items.is_empty(), shuf_btn).clicked() {
+                                let mut sh = items.to_vec();
+                                let n = sh.len();
+                                let seed = ui.ctx().input(|i| (i.time * 1000.0) as usize);
+                                for i in (1..n).rev() {
+                                    let j = (seed.wrapping_mul(31).wrapping_add(i * 17)) % (i + 1);
+                                    sh.swap(i, j);
+                                }
+                                intents.push(UiIntent::PlayPlaylist {
+                                    videos: sh,
+                                    start_index: 0,
+                                });
+                            }
                         });
-                    }
-                });
-            });
+                    });
+            },
+        );
 
         // Right column: Filter chips (All / Videos / Shorts) + numbered horizontal rows
         ui.allocate_ui_with_layout(
@@ -4914,6 +4928,8 @@ pub fn render_playlist_collection_page(
                                             vec2(tw, 90.0),
                                             egui::Layout::top_down(egui::Align::LEFT),
                                             |ui| {
+                                                ui.set_min_width(tw);
+                                                ui.set_max_width(tw);
                                                 ui.add_space(4.0);
                                                 if ui
                                                     .add(egui::Label::new(RichText::new(clamp_two_lines(&item.title, 76)).size(14.5).strong().color(TEXT_PRIMARY)).wrap().sense(Sense::click()))
@@ -5932,10 +5948,10 @@ mod headless_visual_audit {
                                     paint_icon(ui.painter(), cr.center(), 12.0, Icon::ChevronRight, TEXT_PRIMARY);
                                 });
                                 ui.add_space(4.0);
-                                let _ = sidebar_item(ui, Icon::History, "History", false, false);
-                                let _ = sidebar_item(ui, Icon::WatchLater, "Watch later", false, false);
-                                let _ = sidebar_item(ui, Icon::ThumbUp, "Liked videos", false, false);
-                                let _ = sidebar_item(ui, Icon::Downloads, "Downloads", false, false);
+                                let _ = sidebar_item(ui, Icon::History, "History", page == NavPage::History, false);
+                                let _ = sidebar_item(ui, Icon::WatchLater, "Watch later", page == NavPage::WatchLater, false);
+                                let _ = sidebar_item(ui, Icon::ThumbUp, "Liked videos", page == NavPage::Liked, false);
+                                let _ = sidebar_item(ui, Icon::Downloads, "Downloads", page == NavPage::Downloads, false);
                                 ui.add_space(8.0);
                                 ui.separator();
                                 ui.add_space(8.0);
@@ -5944,7 +5960,7 @@ mod headless_visual_audit {
                                     ui.label(RichText::new("Explore").size(15.0).strong().color(TEXT_PRIMARY));
                                 });
                                 ui.add_space(4.0);
-                                let _ = sidebar_item(ui, Icon::Trending, "Trending", false, false);
+                                let _ = sidebar_item(ui, Icon::Trending, "Trending", page == NavPage::Trending, false);
                                 let _ = sidebar_item(ui, Icon::Gaming, "Gaming", false, false);
                                 let _ = sidebar_item(ui, Icon::Music, "Music", false, false);
                                 ui.add_space(8.0);
@@ -6027,6 +6043,10 @@ mod headless_visual_audit {
                                 NavPage::Channel => render_channel(ui, &mut vctx, &mut intents),
                                 NavPage::Playlist => render_playlist_page(ui, &mut vctx, &mut intents),
                                 NavPage::Settings => render_settings(ui, &mut vctx, &mut intents),
+                                NavPage::History => render_history_page(ui, &home.videos[..home.videos.len().min(12)], false, vctx.images, &mut intents),
+                                NavPage::WatchLater => render_playlist_collection_page(ui, "Watch later", "Doruk", &home.videos[..home.videos.len().min(12)], false, "Empty", true, vctx.images, &mut intents),
+                                NavPage::Subscriptions => render_subscriptions_page(ui, &home.videos[..home.videos.len().min(12)], false, vctx.images, &mut intents),
+                                NavPage::Trending => render_explore_page(ui, "Trending", Icon::Trending, &home.videos[..home.videos.len().min(12)], false, "Empty", vctx.images, &mut intents),
                                 _ => {}
                             }
                         });
@@ -6061,5 +6081,9 @@ mod headless_visual_audit {
         }
         render_page("11_settings", NavPage::Settings, None, None, None, None, &[], None, None, false, false, 1.0, 0.0);
         render_page("12_watch_queue_osd", NavPage::Watch, Some(&sample_vid), watch.as_ref(), None, None, &home.videos[..home.videos.len().min(6)], Some(("+10s".to_string(), 1.0)), Some(pos2(500.0, 350.0)), false, false, 1.0, 0.0);
+        render_page("13_history", NavPage::History, None, None, None, None, &[], None, None, false, false, 1.0, 0.0);
+        render_page("14_watch_later", NavPage::WatchLater, None, None, None, None, &[], None, None, false, false, 1.0, 0.0);
+        render_page("15_subscriptions", NavPage::Subscriptions, None, None, None, None, &[], None, None, false, false, 1.0, 0.0);
+        render_page("16_trending", NavPage::Trending, None, None, None, None, &[], None, None, false, false, 1.0, 0.0);
     }
 }

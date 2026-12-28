@@ -252,6 +252,11 @@ impl YouTubeClient {
                 }
             }
             feed.videos = combined;
+            if feed.videos.is_empty() {
+                if let Ok(sr) = self.search("popular videos", SearchFilter::Videos).await {
+                    feed.videos = sr.videos.into_iter().filter(|v| !v.is_short).collect();
+                }
+            }
             // Synthetic infinite pagination cursor so signed-out Home NEVER hits a dead end!
             feed.continuation = Some("anon_page:1".to_string());
             if feed.shorts.is_empty() {
@@ -489,6 +494,26 @@ impl YouTubeClient {
                 if let Some(v) = b.get(i) {
                     if !out.iter().any(|e: &VideoItem| e.video_id == v.video_id) {
                         out.push(v.clone());
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Ok(val) = self
+                .post_innertube("search", json!({ "query": "#shorts", "params": "EgIYAQ%3D%3D" }))
+                .await
+            {
+                let sr = parser::parse_search_results("#shorts", &val);
+                for mut s in sr.shorts {
+                    s.is_short = true;
+                    out.push(s);
+                }
+                for mut v in sr.videos {
+                    if v.is_short || v.duration_secs.unwrap_or(999) <= 65 {
+                        v.is_short = true;
+                        if !out.iter().any(|e| e.video_id == v.video_id) {
+                            out.push(v);
+                        }
                     }
                 }
             }
@@ -1201,5 +1226,109 @@ mod live_audit_tests {
             .expect("channel search failed");
         println!("CHANNEL SEARCH 'HOI4': {} results", ch_search.search_results.len());
         assert!(!ch_search.search_results.is_empty(), "expected channel search results");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn live_watch_comments_chapters_and_gpu_decode_audit() {
+        let yt = YouTubeClient::new();
+        let home = yt.get_home_feed().await.expect("home failed");
+        let vid = home.videos.first().expect("no home video").clone();
+        println!("TESTING WATCH ON: '{}' ({})", vid.title, vid.video_id);
+
+        let watch = yt
+            .get_watch_page(&vid.video_id, Some(&vid))
+            .await
+            .expect("watch page failed");
+        println!(
+            "WATCH: likes={:?} count={:?} comments_tok={} comments={} chapters={} related={}",
+            watch.like_count_text,
+            watch.comment_count_text,
+            watch.comments_continuation.is_some(),
+            watch.comments.len(),
+            watch.chapters.len(),
+            watch.related_videos.len()
+        );
+        if let Some(c0) = watch.comments.first() {
+            println!("  FIRST COMMENT: {} -> {}", c0.author, &c0.text.chars().take(60).collect::<String>());
+        }
+        assert!(!watch.related_videos.is_empty(), "expected related videos");
+        assert!(
+            watch.comments_continuation.is_some(),
+            "expected comments_continuation token on watch page"
+        );
+        assert!(
+            !watch.comments.is_empty(),
+            "expected live comments to load on watch page!"
+        );
+
+        // Test live GPU video decode (30 consecutive frames + seek(0)!) on a real video
+        let (audio, bundle) = yt
+            .resolve_media_streams(&vid.video_id, AudioQuality::High)
+            .await
+            .expect("media resolve failed");
+        println!(
+            "MEDIA: audio={}kbps dur={:?}ms video_streams={}",
+            audio.bitrate / 1000,
+            audio.duration_ms,
+            bundle.streams.len()
+        );
+        assert!(!bundle.streams.is_empty());
+
+        #[cfg(windows)]
+        {
+            let hw = crate::hardware::HardwareProfile::detect();
+            let plan = hw.select_decode_plan(
+                crate::model::DecodeMode::default(),
+                crate::model::UpscaleMode::Auto,
+                crate::model::HdrMode::Auto,
+                false,
+                false,
+            );
+            let cands = bundle.ordered_candidates(
+                crate::model::VideoQuality::Fhd1080p,
+                1080,
+                false,
+                crate::model::CodecPreference::default(),
+                plan.av1_hw_supported,
+            );
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gp = crate::video_gpu::GpuFrameParams {
+                target_w: 1280,
+                target_h: 720,
+                upscale: plan.effective_upscale,
+                vsr_strength: 2,
+                cas_sharpness: 0.4,
+                hdr_mode: plan.effective_hdr,
+            };
+            let mut opened = None;
+            for s in cands.iter().take(6) {
+                if let Ok(dec) = crate::video_gpu::MfGpuDecoder::open_stream(
+                    s,
+                    yt.http_client(),
+                    &tokio::runtime::Handle::current(),
+                    cancel.clone(),
+                    plan.adapter_index,
+                    plan.adapter_vendor,
+                    0,
+                ) {
+                    println!("GPU OPENED: {} {}x{}@{}fps", s.codec.label(), dec.width, dec.height, s.fps);
+                    opened = Some(dec);
+                    break;
+                }
+            }
+            let mut dec = opened.expect("GPU decoder should open a live YouTube stream");
+            let mut pts_list = Vec::new();
+            for _ in 0..20 {
+                let f = dec.read_next_frame(&gp).expect("read_next_frame failed").expect("unexpected EOF");
+                pts_list.push(f.pts_ms);
+            }
+            println!("GPU 20 FRAMES PTS: {:?}..{:?}", pts_list.first(), pts_list.last());
+            assert!(pts_list.last().unwrap() > pts_list.first().unwrap(), "PTS must advance");
+            assert!(dec.seek(0), "seek(0) should succeed");
+            let f0 = dec.read_next_frame(&gp).expect("read after seek(0)").expect("frame after seek(0)");
+            println!("AFTER SEEK(0) PTS: {}ms", f0.pts_ms);
+            assert!(f0.pts_ms <= 200, "seek(0) should land near 0ms, got {}ms", f0.pts_ms);
+        }
     }
 }

@@ -771,26 +771,36 @@ pub fn parse_watch_page(video_id: &str, fallback: Option<&VideoItem>, root: &Val
                 }
             }
             if let Some(sec) = item.get("itemSectionRenderer") {
-                if sec.get("sectionIdentifier").and_then(|v| v.as_str()) == Some("comment-item-section")
-                    || sec
-                        .pointer("/contents/0/continuationItemRenderer")
-                        .is_some()
-                {
-                    if let Some(tok) = sec
-                        .pointer("/contents/0/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
-                        .and_then(|v| v.as_str())
-                    {
-                        comments_continuation = Some(tok.to_string());
+                let is_comment_sec = sec.get("sectionIdentifier").and_then(|v| v.as_str())
+                    == Some("comment-item-section")
+                    || sec.get("targetId").and_then(|v| v.as_str()) == Some("comments-section");
+                if let Some(arr) = sec.get("contents").and_then(|v| v.as_array()) {
+                    for c in arr {
+                        if let Some(tok) = c
+                            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                            .and_then(|v| v.as_str())
+                        {
+                            if is_comment_sec || comments_continuation.is_none() {
+                                comments_continuation = Some(tok.to_string());
+                            }
+                        }
+                        if comment_count_text.is_none() {
+                            if let Some(ct) = c
+                                .pointer("/commentsEntryPointHeaderRenderer/commentCount")
+                                .and_then(text_of)
+                            {
+                                comment_count_text = Some(ct);
+                            }
+                        }
                     }
-                }
-                if let Some(ct) = sec
-                    .pointer("/contents/0/commentsEntryPointHeaderRenderer/commentCount")
-                    .and_then(text_of)
-                {
-                    comment_count_text = Some(ct);
                 }
             }
         }
+    }
+
+    // Fallback: extract comments continuation token from engagementPanels (modern YouTube layout!)
+    if comments_continuation.is_none() {
+        comments_continuation = find_comments_continuation_in_panels(root);
     }
 
     // Parse official structured YouTube chapters (manual + auto-generated) from Innertube `/next`,
@@ -1047,6 +1057,57 @@ pub fn parse_chapters_from_description(desc: &str) -> Vec<VideoChapter> {
         chapters.clear();
     }
     chapters
+}
+
+fn find_comments_continuation_in_panels(root: &Value) -> Option<String> {
+    let panels = root.get("engagementPanels").and_then(|v| v.as_array())?;
+    for panel in panels {
+        let Some(eps) = panel.get("engagementPanelSectionListRenderer") else {
+            continue;
+        };
+        let pid = eps
+            .get("panelIdentifier")
+            .or_else(|| eps.get("targetId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !pid.contains("comment") {
+            continue;
+        }
+        if let Some(tok) = find_first_continuation_token(eps) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn find_first_continuation_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(tok) = node
+                .pointer("/continuationCommand/token")
+                .and_then(|v| v.as_str())
+            {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(tok) = find_first_continuation_token(v) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(tok) = find_first_continuation_token(item) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoComment>) {
