@@ -3,12 +3,141 @@ use reqwest::header::{RANGE, USER_AGENT};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
-const CHUNK_SIZE: u64 = 128 * 1024; // 128 KB (~8s of 128 kbps audio -> fast initial startup)
+pub const AUDIO_CHUNK_SIZE: u64 = 128 * 1024;
+pub const VIDEO_CHUNK_SIZE: u64 = 128 * 1024;
+const CHUNK_SIZE: u64 = AUDIO_CHUNK_SIZE; // 128 KB (~8s of 128 kbps audio -> fast initial startup)
 const MAX_CACHED_CHUNKS: usize = 32; // Hard cap: 4 MB RAM max per active stream
 const PREFETCH_AHEAD: u64 = 3; // Keep next 3 chunks (~24s) prefetched over warm H2 connection
+
+struct PrewarmedEntry {
+    chunk0: Vec<u8>,
+    tail_chunk: Option<(u64, Vec<u8>)>,
+    total_len: u64,
+    chunk_size: u64,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct PrewarmCache {
+    entries: HashMap<String, PrewarmedEntry>,
+    in_flight: HashSet<String>,
+}
+
+fn prewarm_cache() -> &'static Mutex<PrewarmCache> {
+    static CACHE: OnceLock<Mutex<PrewarmCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PrewarmCache::default()))
+}
+
+/// Speculatively pre-download chunk 0 (128 KB) of an upcoming audio or video stream into a
+/// bounded RAM cache (max 8 entries = ~1 MB RAM, 5-min TTL) so clicking a hovered video,
+/// swiping Shorts, or Autoplay Next starts with **0 ms network wait**!
+pub fn prewarm_stream_chunk0(
+    client: reqwest::Client,
+    rt: &tokio::runtime::Handle,
+    url: String,
+    user_agent: String,
+    known_len: Option<u64>,
+    chunk_size: u64,
+) {
+    {
+        let mut cache = prewarm_cache().lock();
+        if let Some(e) = cache.entries.get(&url) {
+            if e.fetched_at.elapsed() < Duration::from_secs(300) && e.chunk_size == chunk_size {
+                return;
+            }
+        }
+        if !cache.in_flight.insert(url.clone()) {
+            return;
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    rt.spawn(async move {
+        let res = fetch_chunk_async(
+            &client,
+            &url,
+            &user_agent,
+            0,
+            chunk_size,
+            known_len.unwrap_or(0),
+            &cancel,
+        )
+        .await;
+        if let Ok((bytes, discovered_total)) = res {
+            if !bytes.is_empty() {
+                let total_len = discovered_total
+                    .or(known_len)
+                    .unwrap_or(bytes.len() as u64);
+                // Store chunk 0 IMMEDIATELY so fast clicks (~200ms after hover) already get a 0ms RAM hit!
+                {
+                    let mut cache = prewarm_cache().lock();
+                    while cache.entries.len() >= 6 {
+                        if let Some(oldest) = cache
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, e)| e.fetched_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.entries.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    cache.entries.insert(
+                        url.clone(),
+                        PrewarmedEntry {
+                            chunk0: bytes,
+                            tail_chunk: None,
+                            total_len,
+                            chunk_size,
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                }
+                // Then prewarm the tail chunk (WebM Cues / MP4 moov) over the now-warm HTTP/2 connection
+                // and attach it if the entry hasn't been consumed yet!
+                if total_len > chunk_size {
+                    let last_idx = (total_len - 1) / chunk_size;
+                    if last_idx > 0 {
+                        if let Ok((tail_bytes, _)) = fetch_chunk_async(
+                            &client,
+                            &url,
+                            &user_agent,
+                            last_idx,
+                            chunk_size,
+                            total_len,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            if !tail_bytes.is_empty() {
+                                let mut cache = prewarm_cache().lock();
+                                if let Some(entry) = cache.entries.get_mut(&url) {
+                                    entry.tail_chunk = Some((last_idx, tail_bytes));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prewarm_cache().lock().in_flight.remove(&url);
+    });
+}
+
+fn take_prewarmed_chunks(url: &str, chunk_size: u64) -> Option<(Vec<u8>, Option<(u64, Vec<u8>)>, u64)> {
+    let mut cache = prewarm_cache().lock();
+    let e = cache.entries.remove(url)?;
+    if e.fetched_at.elapsed() < Duration::from_secs(300) && e.chunk_size == chunk_size {
+        Some((e.chunk0, e.tail_chunk, e.total_len))
+    } else {
+        None
+    }
+}
 
 struct ChunkStore {
     chunks: HashMap<u64, Vec<u8>>,
@@ -89,11 +218,14 @@ impl HttpRangeMediaSource {
             user_agent,
             known_len,
             cancel,
-            128 * 1024,
+            VIDEO_CHUNK_SIZE,
             64,
             6,
         );
-        src.spawn_chunk_fetch(0);
+        // Only spawn network chunk 0 if not already prewarmed in RAM!
+        if !src.store.0.lock().chunks.contains_key(&0) {
+            src.spawn_chunk_fetch(0);
+        }
         src
     }
 
@@ -109,13 +241,27 @@ impl HttpRangeMediaSource {
         max_cached_chunks: usize,
         prefetch_ahead: u64,
     ) -> Self {
+        let mut chunks = HashMap::new();
+        let mut lru = VecDeque::new();
+        let mut total_len = known_len.unwrap_or(0);
+        if let Some((pre_bytes, pre_tail, pre_total)) = take_prewarmed_chunks(&url, chunk_size) {
+            chunks.insert(0, pre_bytes);
+            lru.push_back(0);
+            if let Some((tail_idx, tail_bytes)) = pre_tail {
+                chunks.insert(tail_idx, tail_bytes);
+                lru.push_back(tail_idx);
+            }
+            if pre_total > 0 {
+                total_len = pre_total;
+            }
+        }
         let store = Arc::new((
             Mutex::new(ChunkStore {
-                chunks: HashMap::new(),
-                lru: VecDeque::new(),
+                chunks,
+                lru,
                 in_flight: HashSet::new(),
                 errors: HashMap::new(),
-                total_len: known_len.unwrap_or(0),
+                total_len,
                 active_chunk: 0,
             }),
             Condvar::new(),

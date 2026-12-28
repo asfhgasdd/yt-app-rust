@@ -1463,6 +1463,27 @@ mod live_audit_tests {
                 let tf2 = std::time::Instant::now();
                 let _ = dec2.read_next_frame(&gp).expect("recycled vp9 f1");
                 println!("[PROFILE] RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open2, tf2.elapsed().as_millis(), t2.elapsed().as_millis());
+
+                // Compare PREWARMED-RAM + RECYCLED-GPU (hovered video / next Short / Autoplay Next!)
+                crate::audio::stream_source::prewarm_stream_chunk0(
+                    yt.http_client().clone(),
+                    &tokio::runtime::Handle::current(),
+                    vp9.url.clone(),
+                    vp9.user_agent.clone(),
+                    vp9.content_length,
+                    crate::audio::stream_source::VIDEO_CHUNK_SIZE,
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                let reusable2 = Some(dec2.into_reusable());
+                let t_pre = std::time::Instant::now();
+                let mut dec3 = crate::video_gpu::MfGpuDecoder::open_stream_with_ctx(
+                    vp9, yt.http_client(), &tokio::runtime::Handle::current(),
+                    cancel.clone(), plan.adapter_index, plan.adapter_vendor, 0, reusable2,
+                ).map_err(|(e, _)| e).expect("prewarmed vp9 failed");
+                let open_pre = t_pre.elapsed().as_millis();
+                let tf_pre = std::time::Instant::now();
+                let _ = dec3.read_next_frame(&gp).expect("prewarmed vp9 f1");
+                println!("[PROFILE] PREWARMED-0RTT + RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open_pre, tf_pre.elapsed().as_millis(), t_pre.elapsed().as_millis());
             }
             if let Some(h264) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::H264 && s.height == 1080) {
                 let t3 = std::time::Instant::now();

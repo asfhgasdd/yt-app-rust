@@ -755,14 +755,38 @@ fn blit_textured_rect(
             if is_1to1 {
                 let base_tx = ((u0 + (ix0 as f32 + 0.5 - x0) * du) * tw as f32).floor() as isize;
                 let base_ty = ((v0 + (iy0 as f32 + 0.5 - y0) * dv) * th as f32).floor() as isize;
+                let span = (ix1 - ix0) as usize;
+                let in_bounds_x = base_tx >= 0 && (base_tx as usize) + span <= tw;
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2 = in_bounds_x && std::arch::is_x86_feature_detected!("avx2");
                 for y in iy0..iy1 {
                     let ty = (base_ty + (y - iy0) as isize).clamp(0, (th - 1) as isize) as usize;
                     let src_row = &pixels[ty * tw..(ty + 1) * tw];
                     let fb_row = &mut fb_band[(y - band_y0) as usize * fb_width..];
-                    for x in ix0..ix1 {
-                        let tx = (base_tx + (x - ix0) as isize).clamp(0, (tw - 1) as isize) as usize;
-                        let c = src_row[tx];
-                        fb_row[x as usize] = pack_rgb(c.r(), c.g(), c.b());
+                    if in_bounds_x {
+                        let sx = base_tx as usize;
+                        let dx = ix0 as usize;
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            unsafe {
+                                blit_rgba_to_xrgb_avx2(
+                                    src_row.as_ptr().add(sx) as *const u32,
+                                    fb_row.as_mut_ptr().add(dx),
+                                    span,
+                                );
+                            }
+                            continue;
+                        }
+                        for i in 0..span {
+                            let c = src_row[sx + i];
+                            fb_row[dx + i] = pack_rgb(c.r(), c.g(), c.b());
+                        }
+                    } else {
+                        for x in ix0..ix1 {
+                            let tx = (base_tx + (x - ix0) as isize).clamp(0, (tw - 1) as isize) as usize;
+                            let c = src_row[tx];
+                            fb_row[x as usize] = pack_rgb(c.r(), c.g(), c.b());
+                        }
                     }
                 }
                 return;
@@ -1114,6 +1138,33 @@ fn blend_premul_rgb(dst: u32, sr: u32, sg: u32, sb: u32, inv_a: u32) -> u32 {
     let og = (sg + mul255(dg, inv_a)).min(255);
     let ob = (sb + mul255(db, inv_a)).min(255);
     (or << 16) | (og << 8) | ob
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blit_rgba_to_xrgb_avx2(src: *const u32, dst: *mut u32, count: usize) {
+    use std::arch::x86_64::*;
+    // Color32 memory bytes: [R, G, B, A] -> softbuffer u32 (0x00RRGGBB) bytes: [B, G, R, 0]
+    // Using -1 (0x80) in vpshufb zeroes the top alpha byte in the same single instruction!
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1,
+        2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1,
+    );
+    let mut i = 0usize;
+    while i + 8 <= count {
+        let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let xrgb = _mm256_shuffle_epi8(v, shuf);
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, xrgb);
+        i += 8;
+    }
+    while i < count {
+        let rgba = *src.add(i);
+        let r = rgba & 0xFF;
+        let g = (rgba >> 8) & 0xFF;
+        let b = (rgba >> 16) & 0xFF;
+        *dst.add(i) = (r << 16) | (g << 8) | b;
+        i += 1;
+    }
 }
 
 #[cfg(test)]

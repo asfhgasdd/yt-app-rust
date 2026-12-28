@@ -1611,6 +1611,36 @@ impl YtApp {
                 AsyncMsg::MediaPrefetched { video_id, result } => {
                     self.media_prefetching.remove(&video_id);
                     if let Ok((audio_stream, vbundle)) = result {
+                        // Also prewarm chunk 0 (128 KB) of BOTH audio and top-ranked video stream in RAM
+                        // so clicking a hovered video, swiping Shorts, or Autoplay Next has 0 ms network wait!
+                        crate::audio::stream_source::prewarm_stream_chunk0(
+                            self.yt.http_client().clone(),
+                            self.rt.handle(),
+                            audio_stream.url.clone(),
+                            audio_stream.user_agent.clone(),
+                            audio_stream.content_length,
+                            crate::audio::stream_source::AUDIO_CHUNK_SIZE,
+                        );
+                        let (_, _, auto_h) = self.compute_target_video_dims_and_auto_h();
+                        let prefer_hdr = self.active_plan.effective_hdr != crate::model::HdrMode::Off;
+                        let cands = vbundle.ordered_candidates(
+                            self.settings.video_quality,
+                            auto_h,
+                            prefer_hdr,
+                            self.settings.codec_preference,
+                            self.active_plan.av1_hw_supported,
+                        );
+                        if let Some(top_vid) = cands.first() {
+                            crate::audio::stream_source::prewarm_stream_chunk0(
+                                self.yt.http_client().clone(),
+                                self.rt.handle(),
+                                top_vid.url.clone(),
+                                top_vid.user_agent.clone(),
+                                top_vid.content_length,
+                                crate::audio::stream_source::VIDEO_CHUNK_SIZE,
+                            );
+                        }
+
                         if self.media_cache.len() >= 24 {
                             if let Some(oldest_key) = self
                                 .media_cache
