@@ -139,6 +139,8 @@ pub struct VideoChapter {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoComment {
+    #[serde(default)]
+    pub comment_id: String,
     pub author: String,
     pub author_avatar_url: Option<String>,
     pub published_text: String,
@@ -147,6 +149,37 @@ pub struct VideoComment {
     pub reply_count: Option<String>,
     pub is_pinned: bool,
     pub is_hearted: bool,
+    #[serde(default)]
+    pub is_liked: bool,
+    #[serde(default)]
+    pub is_disliked: bool,
+    #[serde(default)]
+    pub like_action: Option<String>,
+    #[serde(default)]
+    pub dislike_action: Option<String>,
+    #[serde(default)]
+    pub reply_params: Option<String>,
+    #[serde(default)]
+    pub replies_continuation: Option<String>,
+    #[serde(default)]
+    pub replies: Vec<VideoComment>,
+    #[serde(default)]
+    pub replies_expanded: bool,
+    #[serde(default)]
+    pub replies_loading: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveChatMessage {
+    pub id: String,
+    pub author: String,
+    pub author_avatar_url: Option<String>,
+    pub text: String,
+    pub timestamp_text: String,
+    pub is_owner: bool,
+    pub is_moderator: bool,
+    pub is_member: bool,
+    pub superchat_amount: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,7 +195,159 @@ pub struct WatchPageData {
     pub related_chips: Vec<FeedChip>,
     pub comment_count_text: Option<String>,
     pub comments_continuation: Option<String>,
+    #[serde(default)]
+    pub create_comment_params: Option<String>,
+    #[serde(default)]
+    pub live_chat_continuation: Option<String>,
+    #[serde(default)]
+    pub live_chat_send_params: Option<String>,
     pub comments: Vec<VideoComment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UploadVisibility {
+    #[default]
+    Private,
+    Unlisted,
+    Public,
+}
+
+impl UploadVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            UploadVisibility::Private => "Private",
+            UploadVisibility::Unlisted => "Unlisted",
+            UploadVisibility::Public => "Public",
+        }
+    }
+
+    pub fn api_value(self) -> &'static str {
+        match self {
+            UploadVisibility::Private => "PRIVATE",
+            UploadVisibility::Unlisted => "UNLISTED",
+            UploadVisibility::Public => "PUBLIC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UploadStep {
+    #[default]
+    SelectFile,
+    Details,
+    VideoElements,
+    Checks,
+    Visibility,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UploadDraft {
+    pub open: bool,
+    pub step: UploadStep,
+    pub file_path: Option<std::path::PathBuf>,
+    pub filename: String,
+    pub file_size_bytes: u64,
+    pub title: String,
+    pub description: String,
+    pub thumbnail_path: Option<std::path::PathBuf>,
+    pub made_for_kids: Option<bool>,
+    pub show_more_details: bool,
+    pub tags: String,
+    pub category: String,
+    pub visibility: UploadVisibility,
+    pub instant_premiere: bool,
+    pub schedule_enabled: bool,
+    pub schedule_date: String,
+    pub uploading: bool,
+    pub upload_progress: f32,
+    pub upload_status: String,
+    pub uploaded_video_id: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveStudioRail {
+    #[default]
+    Stream,
+    Webcam,
+    Manage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveBottomTab {
+    #[default]
+    StreamSettings,
+    Analytics,
+    StreamHealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamLatencyMode {
+    Normal,
+    #[default]
+    Low,
+    UltraLow,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveStudioState {
+    pub rail: LiveStudioRail,
+    pub bottom_tab: LiveBottomTab,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub visibility: UploadVisibility,
+    pub made_for_kids: bool,
+    pub stream_key: String,
+    pub show_stream_key: bool,
+    pub rtmp_url: String,
+    pub backup_rtmp_url: String,
+    pub latency: StreamLatencyMode,
+    pub enable_dvr: bool,
+    pub enable_auto_start: bool,
+    pub enable_auto_stop: bool,
+    pub added_delay: bool,
+    pub is_live: bool,
+    pub stream_health: String,
+    pub concurrent_viewers: u64,
+    pub live_likes: u64,
+    pub edit_modal_open: bool,
+    pub chat_messages: Vec<LiveChatMessage>,
+    pub chat_draft: String,
+    pub broadcast_video_id: Option<String>,
+    pub status_banner: Option<String>,
+}
+
+impl Default for LiveStudioState {
+    fn default() -> Self {
+        Self {
+            rail: LiveStudioRail::Stream,
+            bottom_tab: LiveBottomTab::StreamSettings,
+            title: "Live Stream".to_string(),
+            description: String::new(),
+            category: "Gaming".to_string(),
+            visibility: UploadVisibility::Public,
+            made_for_kids: false,
+            stream_key: String::new(),
+            show_stream_key: false,
+            rtmp_url: "rtmp://a.rtmp.youtube.com/live2".to_string(),
+            backup_rtmp_url: "rtmp://b.rtmp.youtube.com/live2?backup=1".to_string(),
+            latency: StreamLatencyMode::Low,
+            enable_dvr: true,
+            enable_auto_start: true,
+            enable_auto_stop: true,
+            added_delay: false,
+            is_live: false,
+            stream_health: "No data".to_string(),
+            concurrent_viewers: 0,
+            live_likes: 0,
+            edit_modal_open: false,
+            chat_messages: Vec::new(),
+            chat_draft: String::new(),
+            broadcast_video_id: None,
+            status_banner: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

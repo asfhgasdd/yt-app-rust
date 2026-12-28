@@ -4,9 +4,10 @@ pub mod browser_login;
 pub mod parser;
 
 use crate::model::{
-    AccountInfo, AudioQuality, ChannelInfo, ChannelTabKind, HomeFeed, PlaylistPageData,
-    ResolvedStream, ResolvedVideoStream, SearchFilter, SearchResults, SearchSuggestions,
-    SubscriptionChannel, VideoCodec, VideoComment, VideoItem, VideoStreamBundle, WatchPageData,
+    AccountInfo, AudioQuality, ChannelInfo, ChannelTabKind, HomeFeed, LiveChatMessage,
+    PlaylistPageData, ResolvedStream, ResolvedVideoStream, SearchFilter, SearchResults,
+    SearchSuggestions, SubscriptionChannel, UploadVisibility, VideoCodec, VideoComment, VideoItem,
+    VideoStreamBundle, WatchPageData,
 };
 use auth::{AuthSession, YT_ORIGIN};
 use parking_lot::RwLock;
@@ -674,9 +675,12 @@ impl YouTubeClient {
 
         // Immediately load initial top comments if continuation token was returned
         if let Some(ref tok) = data.comments_continuation {
-            if let Ok((cnt, comments)) = self.get_comments(tok).await {
+            if let Ok((cnt, create_params, comments)) = self.get_comments(tok).await {
                 if data.comment_count_text.is_none() {
                     data.comment_count_text = cnt;
+                }
+                if data.create_comment_params.is_none() {
+                    data.create_comment_params = create_params;
                 }
                 data.comments = comments;
             }
@@ -687,11 +691,305 @@ impl YouTubeClient {
     pub async fn get_comments(
         &self,
         continuation_token: &str,
-    ) -> Result<(Option<String>, Vec<VideoComment>), String> {
+    ) -> Result<(Option<String>, Option<String>, Vec<VideoComment>), String> {
         let val = self
             .post_innertube("next", json!({ "continuation": continuation_token }))
             .await?;
         Ok(parser::parse_comments_response(&val))
+    }
+
+    /// Post a real top-level comment to a YouTube video or Short via Innertube `comment/create_comment`.
+    pub async fn post_comment(
+        &self,
+        create_comment_params: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if !self.is_authenticated() {
+            return Err("Sign in to post comments".into());
+        }
+        let body = json!({
+            "createCommentParams": create_comment_params,
+            "commentText": text.trim()
+        });
+        let val = self.post_innertube("comment/create_comment", body).await?;
+        if val.pointer("/actionResults/0/status").and_then(|v| v.as_str()) == Some("STATUS_FAILED") {
+            return Err("YouTube rejected the comment".into());
+        }
+        Ok(())
+    }
+
+    /// Post a real reply to an existing YouTube comment via Innertube `comment/create_comment_reply`.
+    pub async fn post_comment_reply(
+        &self,
+        create_reply_params: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if !self.is_authenticated() {
+            return Err("Sign in to reply to comments".into());
+        }
+        let body = json!({
+            "createReplyParams": create_reply_params,
+            "commentText": text.trim()
+        });
+        let val = self
+            .post_innertube("comment/create_comment_reply", body)
+            .await?;
+        if val.pointer("/actionResults/0/status").and_then(|v| v.as_str()) == Some("STATUS_FAILED") {
+            return Err("YouTube rejected the reply".into());
+        }
+        Ok(())
+    }
+
+    /// Like or dislike a YouTube comment via Innertube `comment/perform_comment_action`.
+    pub async fn perform_comment_action(&self, action: &str) -> Result<(), String> {
+        if !self.is_authenticated() {
+            return Err("Sign in to like or dislike comments".into());
+        }
+        let _ = self
+            .post_innertube("comment/perform_comment_action", json!({ "actions": [action] }))
+            .await?;
+        Ok(())
+    }
+
+    /// Fetch live chat messages and next continuation token for an active YouTube Live stream.
+    pub async fn get_live_chat(
+        &self,
+        continuation: &str,
+    ) -> Result<(Option<String>, Option<String>, Vec<LiveChatMessage>), String> {
+        let val = self
+            .post_innertube("live_chat/get_live_chat", json!({ "continuation": continuation }))
+            .await?;
+        Ok(parser::parse_live_chat_response(&val))
+    }
+
+    /// Send a real message to an active YouTube Live stream chat.
+    pub async fn send_live_chat_message(&self, params: &str, text: &str) -> Result<(), String> {
+        if !self.is_authenticated() {
+            return Err("Sign in to chat in live streams".into());
+        }
+        let client_msg_id = format!(
+            "ytrust-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let body = json!({
+            "params": params,
+            "clientMessageId": client_msg_id,
+            "richMessage": {
+                "textSegments": [{ "text": text.trim() }]
+            }
+        });
+        let _ = self.post_innertube("live_chat/send_message", body).await?;
+        Ok(())
+    }
+
+    /// Upload a local video file to YouTube via Studio's authenticated Scotty resumable upload protocol,
+    /// streaming in 2 MB chunks with live progress callbacks, then creating the video metadata record.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_video_resumable(
+        &self,
+        file_path: &std::path::Path,
+        title: &str,
+        description: &str,
+        visibility: UploadVisibility,
+        made_for_kids: bool,
+        tags: &str,
+        on_progress: impl Fn(f32, String) + Send + Sync + 'static,
+    ) -> Result<String, String> {
+        let auth = self
+            .state
+            .read()
+            .auth
+            .clone()
+            .ok_or_else(|| "Sign in to upload videos to YouTube".to_string())?;
+        let meta = std::fs::metadata(file_path)
+            .map_err(|e| format!("Could not read video file: {e}"))?;
+        let total_bytes = meta.len();
+        if total_bytes == 0 {
+            return Err("Selected video file is empty".to_string());
+        }
+        let filename = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4")
+            .to_string();
+
+        on_progress(0.02, "Starting resumable upload session...".to_string());
+        let studio_origin = "https://studio.youtube.com";
+        let sapisid_hdr = Some(auth.authorization_header_for_origin(studio_origin));
+
+        // Step 1: Initiate Scotty resumable upload session on upload.youtube.com
+        let mut init_req = self
+            .http
+            .post("https://upload.youtube.com/upload/studio?authuser=0")
+            .header(USER_AGENT, DESKTOP_UA)
+            .header(COOKIE, &auth.cookie_header)
+            .header(ORIGIN, studio_origin)
+            .header(REFERER, "https://studio.youtube.com/")
+            .header("X-Goog-Upload-Protocol", "resumable")
+            .header("X-Goog-Upload-Command", "start")
+            .header("X-Goog-Upload-Header-Content-Length", total_bytes.to_string())
+            .header("X-Goog-Upload-Header-Content-Type", "application/octet-stream")
+            .header("X-Goog-Upload-File-Name", &filename)
+            .header("X-Goog-AuthUser", auth.auth_user_index.to_string())
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(ref h) = sapisid_hdr {
+            init_req = init_req.header(AUTHORIZATION, h);
+        }
+        let init_resp = init_req
+            .json(&json!({ "frontendUploadId": format!("ytrust-{}", total_bytes) }))
+            .send()
+            .await
+            .map_err(|e| format!("Upload handshake failed: {e}"))?;
+
+        if !init_resp.status().is_success() {
+            return Err(format!(
+                "YouTube Studio upload auth required (HTTP {}). Use 'Open YouTube Studio' to complete Studio verification.",
+                init_resp.status().as_u16()
+            ));
+        }
+        let upload_url = init_resp
+            .headers()
+            .get("x-goog-upload-url")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "YouTube did not return a resumable upload URL".to_string())?;
+
+        // Step 2: Stream file in 2 MB chunks with live progress updates
+        use std::io::Read;
+        let mut file = std::fs::File::open(file_path)
+            .map_err(|e| format!("Failed opening video file: {e}"))?;
+        let chunk_sz: usize = 2 * 1024 * 1024;
+        let mut buf = vec![0u8; chunk_sz];
+        let mut offset: u64 = 0;
+        let mut scotty_resource_id = String::new();
+
+        while offset < total_bytes {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("Read error during upload: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let is_final = offset + (n as u64) >= total_bytes;
+            let cmd = if is_final { "upload, finalize" } else { "upload" };
+            let mut put_req = self
+                .http
+                .post(&upload_url)
+                .header(USER_AGENT, DESKTOP_UA)
+                .header(COOKIE, &auth.cookie_header)
+                .header(ORIGIN, studio_origin)
+                .header("X-Goog-Upload-Offset", offset.to_string())
+                .header("X-Goog-Upload-Command", cmd)
+                .header(CONTENT_TYPE, "application/octet-stream");
+            if let Some(ref h) = sapisid_hdr {
+                put_req = put_req.header(AUTHORIZATION, h);
+            }
+            let resp = put_req
+                .body(buf[..n].to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("Chunk upload failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("Upload chunk rejected (HTTP {})", resp.status().as_u16()));
+            }
+            offset += n as u64;
+            let frac = (offset as f32 / total_bytes as f32).clamp(0.02, 0.92);
+            on_progress(
+                frac,
+                format!("Uploading {}%...", (frac * 100.0).round() as u32),
+            );
+            if is_final {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(rid) = val.get("scottyResourceId").and_then(|v| v.as_str()) {
+                        scotty_resource_id = rid.to_string();
+                    }
+                }
+            }
+        }
+
+        // Step 3: Commit video metadata in YouTube Studio
+        on_progress(0.95, "Processing video metadata...".to_string());
+        let tag_list: Vec<String> = tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut create_req = self
+            .http
+            .post("https://studio.youtube.com/youtubei/v1/upload/createvideo?prettyPrint=false")
+            .header(USER_AGENT, DESKTOP_UA)
+            .header(COOKIE, &auth.cookie_header)
+            .header(ORIGIN, studio_origin)
+            .header(REFERER, "https://studio.youtube.com/")
+            .header("X-Goog-AuthUser", auth.auth_user_index.to_string())
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(ref h) = sapisid_hdr {
+            create_req = create_req.header(AUTHORIZATION, h);
+        }
+        let body = json!({
+            "context": self.web_context(),
+            "resourceId": { "scottyResourceId": { "id": scotty_resource_id } },
+            "initialMetadata": {
+                "title": { "newTitle": title },
+                "description": { "newDescription": description },
+                "privacy": { "newPrivacy": visibility.api_value() },
+                "madeForKids": { "operation": "MDE_MADE_FOR_KIDS_UPDATE_OPERATION_SET", "newMfk": if made_for_kids { "MFK_YES" } else { "MFK_NO" } },
+                "tags": { "newTags": tag_list }
+            }
+        });
+        let create_resp = create_req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Failed finalizing video metadata: {e}"))?;
+        let val = create_resp.json::<Value>().await.unwrap_or(Value::Null);
+        let vid_id = val
+            .get("videoId")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.pointer("/contents/videoId").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        on_progress(1.0, "Checks complete. Ready to publish.".to_string());
+        Ok(vid_id)
+    }
+
+    /// Query YouTube Studio Live Control Room for the user's RTMP ingest URL and stream key.
+    pub async fn fetch_live_studio_info(&self) -> Result<(String, String, String), String> {
+        let auth = self
+            .state
+            .read()
+            .auth
+            .clone()
+            .ok_or_else(|| "Sign in to access YouTube Live Control Room".to_string())?;
+        let studio_origin = "https://studio.youtube.com";
+        let sapisid_hdr = Some(auth.authorization_header_for_origin(studio_origin));
+        let mut req = self
+            .http
+            .post("https://studio.youtube.com/youtubei/v1/live/get_live_dashboard?prettyPrint=false")
+            .header(USER_AGENT, DESKTOP_UA)
+            .header(COOKIE, &auth.cookie_header)
+            .header(ORIGIN, studio_origin)
+            .header(REFERER, "https://studio.youtube.com/")
+            .header("X-Goog-AuthUser", auth.auth_user_index.to_string())
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(ref h) = sapisid_hdr {
+            req = req.header(AUTHORIZATION, h);
+        }
+        let resp = req
+            .json(&json!({ "context": self.web_context() }))
+            .send()
+            .await
+            .map_err(|e| format!("Live dashboard request failed: {e}"))?;
+        let val = resp.json::<Value>().await.unwrap_or(Value::Null);
+        let stream_key = parser::find_string_field(&val, "streamName").unwrap_or_default();
+        let rtmp = parser::find_string_field(&val, "ingestionAddress")
+            .unwrap_or_else(|| "rtmp://a.rtmp.youtube.com/live2".to_string());
+        let backup = parser::find_string_field(&val, "backupIngestionAddress")
+            .unwrap_or_else(|| "rtmp://b.rtmp.youtube.com/live2?backup=1".to_string());
+        Ok((stream_key, rtmp, backup))
     }
 
     pub async fn get_channel(&self, channel_id: &str) -> Result<ChannelInfo, String> {

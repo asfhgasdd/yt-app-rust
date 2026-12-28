@@ -1,7 +1,8 @@
 use crate::model::{
     AccountInfo, ChannelInfo, ChannelPlaylistCard, ChannelPost, ChannelShelf, ChannelTabInfo,
-    ChannelTabKind, FeaturedChannel, FeedChip, HomeFeed, PlaylistPageData, SearchResults,
-    SubscriptionChannel, VideoChapter, VideoComment, VideoItem, WatchPageData, parse_duration_text,
+    ChannelTabKind, FeaturedChannel, FeedChip, HomeFeed, LiveChatMessage, PlaylistPageData,
+    SearchResults, SubscriptionChannel, VideoChapter, VideoComment, VideoItem, WatchPageData,
+    parse_duration_text,
 };
 use serde_json::Value;
 
@@ -865,6 +866,13 @@ pub fn parse_watch_page(video_id: &str, fallback: Option<&VideoItem>, root: &Val
         file_size_bytes: fallback.and_then(|f| f.file_size_bytes),
     };
 
+    let live_chat_continuation = find_live_chat_continuation(root);
+    let create_comment_params = find_string_field(root, "createCommentParams");
+    let mut video = video;
+    if live_chat_continuation.is_some() {
+        video.is_live = true;
+    }
+
     WatchPageData {
         video,
         subscriber_count,
@@ -877,7 +885,57 @@ pub fn parse_watch_page(video_id: &str, fallback: Option<&VideoItem>, root: &Val
         related_chips,
         comment_count_text,
         comments_continuation,
+        create_comment_params,
+        live_chat_continuation,
+        live_chat_send_params: None,
         comments: Vec::new(),
+    }
+}
+
+fn find_live_chat_continuation(root: &Value) -> Option<String> {
+    let conts = root
+        .pointer("/contents/twoColumnWatchNextResults/conversationBar/liveChatRenderer/continuations")
+        .and_then(|v| v.as_array())?;
+    for c in conts {
+        for key in [
+            "reloadContinuationData",
+            "invalidationContinuationData",
+            "timedContinuationData",
+        ] {
+            if let Some(tok) = c.get(key).and_then(|d| d.get("continuation")).and_then(|v| v.as_str()) {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn find_string_field(node: &Value, field: &str) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(s) = map.get(field).and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_string_field(v, field) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_string_field(item, field) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1110,9 +1168,22 @@ fn find_first_continuation_token(node: &Value) -> Option<String> {
     }
 }
 
-pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoComment>) {
+pub fn parse_comments_response(root: &Value) -> (Option<String>, Option<String>, Vec<VideoComment>) {
     let mut count = None;
+    let create_params = find_string_field(root, "createCommentParams");
     let mut comments = Vec::new();
+    let mut reply_cont_by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut reply_params_by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut like_action_by_id: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+
+    collect_comment_thread_metadata(
+        root,
+        &mut reply_cont_by_id,
+        &mut reply_params_by_id,
+        &mut like_action_by_id,
+    );
+
     // 1. Modern YouTube entityBatchUpdate `commentEntityPayload`
     if let Some(muts) = root
         .pointer("/frameworkUpdates/entityBatchUpdate/mutations")
@@ -1120,6 +1191,11 @@ pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoCommen
     {
         for m in muts {
             if let Some(cp) = m.pointer("/payload/commentEntityPayload") {
+                let comment_id = cp
+                    .pointer("/properties/commentId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let author = cp
                     .pointer("/author/displayName")
                     .and_then(|v| v.as_str())
@@ -1150,12 +1226,23 @@ pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoCommen
                     .pointer("/toolbar/replyCount")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty() && *s != "0")
-                    .map(|s| format!("{s} replies"));
+                    .map(|s| if s == "1" { "1 reply".to_string() } else { format!("{s} replies") });
                 let is_hearted = cp.pointer("/toolbar/heartActiveTooltip").is_some();
+                let (like_action, dislike_action) = like_action_by_id
+                    .get(&comment_id)
+                    .cloned()
+                    .unwrap_or((None, None));
+                let reply_params = reply_params_by_id
+                    .get(&comment_id)
+                    .cloned()
+                    .or_else(|| find_string_field(cp, "createReplyParams"));
+                let replies_continuation = reply_cont_by_id.get(&comment_id).cloned();
+
                 if !text.is_empty()
                     && !comments.iter().any(|c: &VideoComment| c.author == author && c.text == text)
                 {
                     comments.push(VideoComment {
+                        comment_id,
                         author,
                         author_avatar_url: avatar,
                         published_text: published,
@@ -1164,6 +1251,15 @@ pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoCommen
                         reply_count: replies,
                         is_pinned: false,
                         is_hearted,
+                        is_liked: false,
+                        is_disliked: false,
+                        like_action,
+                        dislike_action,
+                        reply_params,
+                        replies_continuation,
+                        replies: Vec::new(),
+                        replies_expanded: false,
+                        replies_loading: false,
                     });
                 }
             }
@@ -1171,7 +1267,164 @@ pub fn parse_comments_response(root: &Value) -> (Option<String>, Vec<VideoCommen
     }
     // 2. Classic `commentRenderer` + header count
     collect_legacy_comments(root, &mut count, &mut comments);
-    (count, comments)
+    (count, create_params, comments)
+}
+
+fn collect_comment_thread_metadata(
+    node: &Value,
+    reply_cont: &mut std::collections::HashMap<String, String>,
+    reply_params: &mut std::collections::HashMap<String, String>,
+    like_actions: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(thread) = map.get("commentThreadRenderer") {
+                let cid = thread
+                    .pointer("/commentViewModel/commentViewModel/commentId")
+                    .or_else(|| thread.pointer("/comment/commentRenderer/commentId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !cid.is_empty() {
+                    if let Some(tok) = thread
+                        .pointer("/replies/commentRepliesRenderer")
+                        .and_then(find_first_continuation_token)
+                    {
+                        reply_cont.insert(cid.clone(), tok);
+                    }
+                    if let Some(rp) = find_string_field(thread, "createReplyParams") {
+                        reply_params.insert(cid.clone(), rp);
+                    }
+                }
+            }
+            if let Some(st) = map.get("engagementToolbarStateEntityPayload") {
+                if let Some(key) = st.get("key").and_then(|v| v.as_str()) {
+                    let like = st
+                        .pointer("/likeCommand/performCommentActionEndpoint/action")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let dislike = st
+                        .pointer("/dislikeCommand/performCommentActionEndpoint/action")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if like.is_some() || dislike.is_some() {
+                        like_actions.insert(key.to_string(), (like, dislike));
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_comment_thread_metadata(v, reply_cont, reply_params, like_actions);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_comment_thread_metadata(item, reply_cont, reply_params, like_actions);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_live_chat_response(
+    root: &Value,
+) -> (Option<String>, Option<String>, Vec<LiveChatMessage>) {
+    let mut next_cont = None;
+    if let Some(conts) = root
+        .pointer("/continuationContents/liveChatContinuation/continuations")
+        .and_then(|v| v.as_array())
+    {
+        for c in conts {
+            for key in [
+                "invalidationContinuationData",
+                "timedContinuationData",
+                "reloadContinuationData",
+            ] {
+                if let Some(tok) = c
+                    .get(key)
+                    .and_then(|d| d.get("continuation"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !tok.is_empty() {
+                        next_cont = Some(tok.to_string());
+                        break;
+                    }
+                }
+            }
+            if next_cont.is_some() {
+                break;
+            }
+        }
+    }
+    let send_params = root
+        .pointer("/continuationContents/liveChatContinuation/actionPanel/liveChatMessageInputRenderer/sendButton/buttonRenderer/serviceEndpoint/sendLiveChatMessageEndpoint/params")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            root.pointer("/continuationContents/liveChatContinuation/actionPanel")
+                .and_then(|ap| find_string_field(ap, "params"))
+        });
+
+    let mut msgs = Vec::new();
+    if let Some(actions) = root
+        .pointer("/continuationContents/liveChatContinuation/actions")
+        .and_then(|v| v.as_array())
+    {
+        for act in actions {
+            let item = act
+                .pointer("/addChatItemAction/item")
+                .or_else(|| act.pointer("/replayChatItemAction/actions/0/addChatItemAction/item"));
+            let Some(item) = item else { continue };
+
+            if let Some(r) = item
+                .get("liveChatTextMessageRenderer")
+                .or_else(|| item.get("liveChatPaidMessageRenderer"))
+            {
+                let id = r
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let author = r
+                    .get("authorName")
+                    .and_then(text_of)
+                    .unwrap_or_else(|| "Viewer".into());
+                let avatar = r.get("authorPhoto").and_then(best_thumbnail);
+                let text = r.get("message").and_then(text_of).unwrap_or_default();
+                let timestamp_text = r.get("timestampText").and_then(text_of).unwrap_or_default();
+                let superchat_amount = r.get("purchaseAmountText").and_then(text_of);
+
+                let mut is_owner = false;
+                let mut is_moderator = false;
+                let mut is_member = false;
+                if let Some(badges) = r.get("authorBadges").and_then(|v| v.as_array()) {
+                    for b in badges {
+                        let s = b.to_string().to_ascii_lowercase();
+                        if s.contains("owner") {
+                            is_owner = true;
+                        } else if s.contains("moderator") {
+                            is_moderator = true;
+                        } else if s.contains("member") {
+                            is_member = true;
+                        }
+                    }
+                }
+                if !text.is_empty() || superchat_amount.is_some() {
+                    msgs.push(LiveChatMessage {
+                        id,
+                        author,
+                        author_avatar_url: avatar,
+                        text,
+                        timestamp_text,
+                        is_owner,
+                        is_moderator,
+                        is_member,
+                        superchat_amount,
+                    });
+                }
+            }
+        }
+    }
+    (next_cont, send_params, msgs)
 }
 
 fn collect_legacy_comments(
@@ -1203,7 +1456,13 @@ fn collect_legacy_comments(
                     let likes = cr.get("voteCount").and_then(text_of).unwrap_or_default();
                     let is_pinned = cr.get("pinnedCommentBadge").is_some();
                     if !comments.iter().any(|c| c.text == text && c.author == author) {
+                        let comment_id = cr
+                            .get("commentId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         comments.push(VideoComment {
+                            comment_id,
                             author,
                             author_avatar_url: avatar,
                             published_text: published,
@@ -1212,6 +1471,15 @@ fn collect_legacy_comments(
                             reply_count: None,
                             is_pinned,
                             is_hearted: false,
+                            is_liked: false,
+                            is_disliked: false,
+                            like_action: None,
+                            dislike_action: None,
+                            reply_params: find_string_field(cr, "createReplyParams"),
+                            replies_continuation: None,
+                            replies: Vec::new(),
+                            replies_expanded: false,
+                            replies_loading: false,
                         });
                     }
                 }

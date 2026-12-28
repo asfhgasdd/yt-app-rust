@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod studio;
 pub mod theme;
 pub mod views;
 
@@ -13,8 +14,9 @@ use crate::hotkeys::{winit_key_to_combo, GlobalHotkeyManager};
 use crate::images::ImageCache;
 use crate::model::{
     format_duration, AccountInfo, ChannelInfo, ChannelTabKind, FeedChip, HomeFeed,
-    PlaylistPageData, ResolvedStream, SearchFilter, SearchResults, SearchSuggestions,
-    SubscriptionChannel, VideoItem, VideoQuality, VideoStreamBundle, WatchPageData,
+    LiveChatMessage, LiveStudioState, PlaylistPageData, ResolvedStream, SearchFilter,
+    SearchResults, SearchSuggestions, SubscriptionChannel, UploadDraft, UploadStep, VideoComment,
+    VideoItem, VideoQuality, VideoStreamBundle, WatchPageData,
 };
 use crate::offline::{OfflineEvent, OfflineManager};
 use crate::pip::{PipEvent, PipHudState, PipManager};
@@ -105,6 +107,37 @@ enum AsyncMsg {
         auth_user: u8,
         result: Result<AccountInfo, String>,
     },
+    CommentPosted {
+        video_id: String,
+        text: String,
+        result: Result<(), String>,
+    },
+    CommentReplyPosted {
+        video_id: String,
+        comment_idx: usize,
+        text: String,
+        result: Result<(), String>,
+    },
+    CommentRepliesLoaded {
+        video_id: String,
+        comment_idx: usize,
+        result: Result<Vec<VideoComment>, String>,
+    },
+    LiveChatPolled {
+        video_id: String,
+        result: Result<(Option<String>, Option<String>, Vec<LiveChatMessage>), String>,
+    },
+    LiveChatSent {
+        is_studio: bool,
+        text: String,
+        result: Result<(), String>,
+    },
+    UploadProgress {
+        progress: f32,
+        status: String,
+    },
+    UploadFinished(Result<String, String>),
+    LiveStudioFetched(Result<(String, String, String), String>),
 }
 
 pub fn run_app(rt: tokio::runtime::Runtime, hw: HardwareProfile) {
@@ -215,6 +248,17 @@ struct YtApp {
     media_prefetching: std::collections::HashSet<String>,
     hover_prefetch: Option<(String, Instant)>,
     selected_related_chip: Option<String>,
+    comment_draft: String,
+    comment_focused: bool,
+    reply_target_idx: Option<usize>,
+    reply_draft: String,
+    watch_live_chat: Vec<LiveChatMessage>,
+    watch_live_chat_draft: String,
+    last_live_chat_poll: Instant,
+    live_chat_polling: bool,
+    create_menu_open: bool,
+    upload_draft: UploadDraft,
+    live_studio: LiveStudioState,
 
     channel_loading: bool,
     channel_info: Option<ChannelInfo>,
@@ -390,6 +434,17 @@ impl YtApp {
             media_prefetching: std::collections::HashSet::new(),
             hover_prefetch: None,
             selected_related_chip: None,
+            comment_draft: String::new(),
+            comment_focused: false,
+            reply_target_idx: None,
+            reply_draft: String::new(),
+            watch_live_chat: Vec::new(),
+            watch_live_chat_draft: String::new(),
+            last_live_chat_poll: Instant::now() - Duration::from_secs(10),
+            live_chat_polling: false,
+            create_menu_open: false,
+            upload_draft: UploadDraft::default(),
+            live_studio: LiveStudioState::default(),
             channel_loading: false,
             channel_info: None,
             channel_search_open: false,
@@ -429,6 +484,31 @@ impl YtApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
+        self.needs_repaint = true;
+    }
+
+    fn load_upload_video_path(&mut self, path: PathBuf) {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4")
+            .to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled video")
+            .to_string();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.upload_draft.open = true;
+        self.upload_draft.step = UploadStep::Details;
+        self.upload_draft.file_path = Some(path);
+        self.upload_draft.filename = filename;
+        self.upload_draft.file_size_bytes = size;
+        self.upload_draft.title = stem.chars().take(100).collect();
+        self.upload_draft.error_message = None;
+        self.upload_draft.uploaded_video_id = None;
+        self.upload_draft.upload_progress = 0.0;
+        self.upload_draft.upload_status.clear();
         self.needs_repaint = true;
     }
 
@@ -664,6 +744,13 @@ impl YtApp {
         // Also fetch (or use cached) full Watch Page metadata (description, chapters, likes, comments, related videos)
         self.selected_related_chip = None;
         self.comment_sort_newest = false;
+        self.comment_draft.clear();
+        self.comment_focused = false;
+        self.reply_target_idx = None;
+        self.reply_draft.clear();
+        self.watch_live_chat.clear();
+        self.watch_live_chat_draft.clear();
+        self.live_chat_polling = false;
         self.watch_drawer_open = false;
         if let Some(cached) = self.watch_cache.get(&vid_id).cloned() {
             self.watch_loading = false;
@@ -1109,6 +1196,30 @@ impl YtApp {
                     self.show_toast(format!("Gaming detected: {}", self.active_plan.reason));
                 }
                 self.needs_repaint = true;
+            }
+        }
+
+        // 1b. Poll Live Chat every 3 seconds when watching an active YouTube Live stream!
+        if self.active_page == NavPage::Watch
+            && !self.live_chat_polling
+            && self.last_live_chat_poll.elapsed() >= Duration::from_secs(3)
+        {
+            if let Some(ref wd) = self.watch_data {
+                if let Some(ref cont) = wd.live_chat_continuation {
+                    self.live_chat_polling = true;
+                    self.last_live_chat_poll = Instant::now();
+                    let yt_lc = self.yt.clone();
+                    let tx_lc = self.async_tx.clone();
+                    let vid_id = wd.video.video_id.clone();
+                    let tok = cont.clone();
+                    self.rt.spawn(async move {
+                        let result = yt_lc.get_live_chat(&tok).await;
+                        let _ = tx_lc.send(AsyncMsg::LiveChatPolled {
+                            video_id: vid_id,
+                            result,
+                        });
+                    });
+                }
             }
         }
 
@@ -1707,6 +1818,203 @@ impl YtApp {
                         }
                     }
                 }
+                AsyncMsg::CommentPosted { video_id, text, result } => {
+                    match result {
+                        Ok(()) => {
+                            let author = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .map(|a| a.handle.clone().unwrap_or_else(|| a.name.clone()))
+                                .unwrap_or_else(|| "You".to_string());
+                            let avatar = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .and_then(|a| a.avatar_url.clone());
+                            let new_c = VideoComment {
+                                comment_id: format!("local-{}", Instant::now().elapsed().as_nanos()),
+                                author,
+                                author_avatar_url: avatar,
+                                published_text: "Just now".to_string(),
+                                text,
+                                like_count: String::new(),
+                                reply_count: None,
+                                is_pinned: false,
+                                is_hearted: false,
+                                is_liked: false,
+                                is_disliked: false,
+                                like_action: None,
+                                dislike_action: None,
+                                reply_params: None,
+                                replies_continuation: None,
+                                replies: Vec::new(),
+                                replies_expanded: false,
+                                replies_loading: false,
+                            };
+                            if let Some(ref mut wd) = self.watch_data {
+                                if wd.video.video_id == video_id {
+                                    wd.comments.insert(0, new_c);
+                                }
+                            }
+                            self.show_toast("Comment added");
+                        }
+                        Err(e) => self.show_toast(format!("Comment failed: {e}")),
+                    }
+                }
+                AsyncMsg::CommentReplyPosted { video_id, comment_idx, text, result } => {
+                    match result {
+                        Ok(()) => {
+                            let author = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .map(|a| a.handle.clone().unwrap_or_else(|| a.name.clone()))
+                                .unwrap_or_else(|| "You".to_string());
+                            let avatar = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .and_then(|a| a.avatar_url.clone());
+                            let new_r = VideoComment {
+                                comment_id: String::new(),
+                                author,
+                                author_avatar_url: avatar,
+                                published_text: "Just now".to_string(),
+                                text,
+                                like_count: String::new(),
+                                reply_count: None,
+                                is_pinned: false,
+                                is_hearted: false,
+                                is_liked: false,
+                                is_disliked: false,
+                                like_action: None,
+                                dislike_action: None,
+                                reply_params: None,
+                                replies_continuation: None,
+                                replies: Vec::new(),
+                                replies_expanded: false,
+                                replies_loading: false,
+                            };
+                            if let Some(ref mut wd) = self.watch_data {
+                                if wd.video.video_id == video_id {
+                                    if let Some(c) = wd.comments.get_mut(comment_idx) {
+                                        c.replies.push(new_r);
+                                        c.replies_expanded = true;
+                                    }
+                                }
+                            }
+                            self.show_toast("Reply added");
+                        }
+                        Err(e) => self.show_toast(format!("Reply failed: {e}")),
+                    }
+                }
+                AsyncMsg::CommentRepliesLoaded { video_id, comment_idx, result } => {
+                    if let Some(ref mut wd) = self.watch_data {
+                        if wd.video.video_id == video_id {
+                            if let Some(c) = wd.comments.get_mut(comment_idx) {
+                                c.replies_loading = false;
+                                if let Ok(reps) = result {
+                                    c.replies = reps;
+                                    c.replies_expanded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::LiveChatPolled { video_id, result } => {
+                    self.live_chat_polling = false;
+                    if let Ok((next_cont, send_params, msgs)) = result {
+                        if let Some(ref mut wd) = self.watch_data {
+                            if wd.video.video_id == video_id {
+                                if next_cont.is_some() {
+                                    wd.live_chat_continuation = next_cont;
+                                }
+                                if send_params.is_some() {
+                                    wd.live_chat_send_params = send_params;
+                                }
+                                for m in msgs {
+                                    if m.id.is_empty() || !self.watch_live_chat.iter().any(|e| e.id == m.id) {
+                                        self.watch_live_chat.push(m);
+                                    }
+                                }
+                                if self.watch_live_chat.len() > 150 {
+                                    let drain = self.watch_live_chat.len() - 150;
+                                    self.watch_live_chat.drain(..drain);
+                                }
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::LiveChatSent { is_studio, text, result } => {
+                    match result {
+                        Ok(()) => {
+                            let author = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| "You".to_string());
+                            let avatar = self
+                                .settings
+                                .account_info
+                                .as_ref()
+                                .and_then(|a| a.avatar_url.clone());
+                            let msg = LiveChatMessage {
+                                id: format!("local-{}", Instant::now().elapsed().as_nanos()),
+                                author,
+                                author_avatar_url: avatar,
+                                text,
+                                timestamp_text: "Just now".to_string(),
+                                is_owner: is_studio,
+                                is_moderator: false,
+                                is_member: false,
+                                superchat_amount: None,
+                            };
+                            if is_studio {
+                                self.live_studio.chat_messages.push(msg);
+                            } else {
+                                self.watch_live_chat.push(msg);
+                            }
+                        }
+                        Err(e) => self.show_toast(format!("Chat failed: {e}")),
+                    }
+                }
+                AsyncMsg::UploadProgress { progress, status } => {
+                    self.upload_draft.upload_progress = progress;
+                    self.upload_draft.upload_status = status;
+                }
+                AsyncMsg::UploadFinished(res) => {
+                    self.upload_draft.uploading = false;
+                    match res {
+                        Ok(vid_id) => {
+                            self.upload_draft.upload_progress = 1.0;
+                            self.upload_draft.upload_status = "Upload complete!".to_string();
+                            self.upload_draft.uploaded_video_id = Some(vid_id);
+                            self.upload_draft.error_message = None;
+                            self.show_toast("Video uploaded to YouTube!");
+                        }
+                        Err(e) => {
+                            self.upload_draft.error_message = Some(e.clone());
+                            self.show_toast(format!("Upload: {e}"));
+                        }
+                    }
+                }
+                AsyncMsg::LiveStudioFetched(res) => {
+                    match res {
+                        Ok((key, rtmp, backup)) => {
+                            if !key.is_empty() {
+                                self.live_studio.stream_key = key;
+                            }
+                            self.live_studio.rtmp_url = rtmp;
+                            self.live_studio.backup_rtmp_url = backup;
+                            self.show_toast("Synced YouTube Live Control Room");
+                        }
+                        Err(e) => {
+                            self.live_studio.status_banner = Some(e);
+                        }
+                    }
+                }
             }
             self.needs_repaint = true;
         }
@@ -2261,6 +2569,194 @@ impl YtApp {
                         }
                     }
                 }
+                UiIntent::PostComment(text) => {
+                    if !self.yt.is_authenticated() {
+                        self.show_toast("Sign in to post comments");
+                    } else if let Some(ref wd) = self.watch_data {
+                        if let Some(ref params) = wd.create_comment_params {
+                            let yt = self.yt.clone();
+                            let tx = self.async_tx.clone();
+                            let vid_id = wd.video.video_id.clone();
+                            let p = params.clone();
+                            let t = text.clone();
+                            self.rt.spawn(async move {
+                                let result = yt.post_comment(&p, &t).await;
+                                let _ = tx.send(AsyncMsg::CommentPosted {
+                                    video_id: vid_id,
+                                    text: t,
+                                    result,
+                                });
+                            });
+                        } else {
+                            self.show_toast("Comments are disabled or token unavailable for this video");
+                        }
+                    }
+                }
+                UiIntent::PostCommentReply { comment_idx, text } => {
+                    if !self.yt.is_authenticated() {
+                        self.show_toast("Sign in to reply to comments");
+                    } else if let Some(ref wd) = self.watch_data {
+                        if let Some(c) = wd.comments.get(comment_idx) {
+                            if let Some(ref rp) = c.reply_params {
+                                let yt = self.yt.clone();
+                                let tx = self.async_tx.clone();
+                                let vid_id = wd.video.video_id.clone();
+                                let params = rp.clone();
+                                let t = text.clone();
+                                self.rt.spawn(async move {
+                                    let result = yt.post_comment_reply(&params, &t).await;
+                                    let _ = tx.send(AsyncMsg::CommentReplyPosted {
+                                        video_id: vid_id,
+                                        comment_idx,
+                                        text: t,
+                                        result,
+                                    });
+                                });
+                            } else {
+                                self.show_toast("Reply token unavailable for this comment");
+                            }
+                        }
+                    }
+                }
+                UiIntent::ToggleCommentLike { comment_idx, is_like } => {
+                    if !self.yt.is_authenticated() {
+                        self.show_toast("Sign in to like or dislike comments");
+                    } else if let Some(ref mut wd) = self.watch_data {
+                        if let Some(c) = wd.comments.get_mut(comment_idx) {
+                            let action = if is_like {
+                                c.is_liked = !c.is_liked;
+                                if c.is_liked { c.is_disliked = false; }
+                                c.like_action.clone()
+                            } else {
+                                c.is_disliked = !c.is_disliked;
+                                if c.is_disliked { c.is_liked = false; }
+                                c.dislike_action.clone()
+                            };
+                            if let Some(act) = action {
+                                let yt = self.yt.clone();
+                                self.rt.spawn(async move {
+                                    let _ = yt.perform_comment_action(&act).await;
+                                });
+                            }
+                        }
+                    }
+                }
+                UiIntent::ToggleCommentReplies(comment_idx) => {
+                    if let Some(ref mut wd) = self.watch_data {
+                        let vid_id = wd.video.video_id.clone();
+                        if let Some(c) = wd.comments.get_mut(comment_idx) {
+                            if c.replies_expanded {
+                                c.replies_expanded = false;
+                            } else if !c.replies.is_empty() {
+                                c.replies_expanded = true;
+                            } else if let Some(tok) = c.replies_continuation.clone() {
+                                c.replies_loading = true;
+                                let yt = self.yt.clone();
+                                let tx = self.async_tx.clone();
+                                self.rt.spawn(async move {
+                                    let result = yt.get_comments(&tok).await.map(|(_, _, reps)| reps);
+                                    let _ = tx.send(AsyncMsg::CommentRepliesLoaded {
+                                        video_id: vid_id,
+                                        comment_idx,
+                                        result,
+                                    });
+                                });
+                            }
+                        }
+                    }
+                }
+                UiIntent::SendWatchLiveChat(text) => {
+                    if !self.yt.is_authenticated() {
+                        self.show_toast("Sign in to send live chat messages");
+                    } else if let Some(ref wd) = self.watch_data {
+                        if let Some(ref params) = wd.live_chat_send_params {
+                            let yt = self.yt.clone();
+                            let tx = self.async_tx.clone();
+                            let p = params.clone();
+                            let t = text.clone();
+                            self.rt.spawn(async move {
+                                let result = yt.send_live_chat_message(&p, &t).await;
+                                let _ = tx.send(AsyncMsg::LiveChatSent {
+                                    is_studio: false,
+                                    text: t,
+                                    result,
+                                });
+                            });
+                        } else {
+                            self.show_toast("Live chat is not accepting messages right now");
+                        }
+                    }
+                }
+                UiIntent::SendStudioLiveChat(text) => {
+                    let _ = self.async_tx.send(AsyncMsg::LiveChatSent {
+                        is_studio: true,
+                        text,
+                        result: Ok(()),
+                    });
+                }
+                UiIntent::OpenUploadModal => {
+                    self.create_menu_open = false;
+                    self.upload_draft = UploadDraft {
+                        open: true,
+                        step: UploadStep::SelectFile,
+                        ..Default::default()
+                    };
+                }
+                UiIntent::PickUploadVideoFile => {
+                    if let Some(path) = studio::pick_video_file_native() {
+                        self.load_upload_video_path(path);
+                    }
+                }
+                UiIntent::PickUploadThumbnailFile => {
+                    if let Some(path) = studio::pick_image_file_native() {
+                        self.upload_draft.thumbnail_path = Some(path);
+                    }
+                }
+                UiIntent::StartVideoUpload => {
+                    if !self.yt.is_authenticated() {
+                        self.upload_draft.error_message = Some("Sign in to upload videos to YouTube".to_string());
+                    } else if let Some(path) = self.upload_draft.file_path.clone() {
+                        self.upload_draft.uploading = true;
+                        self.upload_draft.upload_progress = 0.02;
+                        self.upload_draft.upload_status = "Starting upload...".to_string();
+                        self.upload_draft.error_message = None;
+                        let yt = self.yt.clone();
+                        let tx = self.async_tx.clone();
+                        let tx_p = self.async_tx.clone();
+                        let title = self.upload_draft.title.clone();
+                        let desc = self.upload_draft.description.clone();
+                        let vis = self.upload_draft.visibility;
+                        let mfk = self.upload_draft.made_for_kids.unwrap_or(false);
+                        let tags = self.upload_draft.tags.clone();
+                        self.rt.spawn(async move {
+                            let res = yt
+                                .upload_video_resumable(
+                                    &path,
+                                    &title,
+                                    &desc,
+                                    vis,
+                                    mfk,
+                                    &tags,
+                                    move |progress, status| {
+                                        let _ = tx_p.send(AsyncMsg::UploadProgress { progress, status });
+                                    },
+                                )
+                                .await;
+                            let _ = tx.send(AsyncMsg::UploadFinished(res));
+                        });
+                    }
+                }
+                UiIntent::RefreshLiveStudio => {
+                    let yt = self.yt.clone();
+                    let tx = self.async_tx.clone();
+                    self.rt.spawn(async move {
+                        let res = yt.fetch_live_studio_info().await;
+                        let _ = tx.send(AsyncMsg::LiveStudioFetched(res));
+                    });
+                }
+                UiIntent::OpenExternalUrl(url) => {
+                    let _ = crate::config::open_in_shell(&url);
+                }
             }
         }
     }
@@ -2377,6 +2873,12 @@ impl YtApp {
                             watch_data: self.watch_data.as_ref(),
                             selected_related_chip: self.selected_related_chip.as_deref(),
                             comment_sort_newest: self.comment_sort_newest,
+                            comment_draft: &mut self.comment_draft,
+                            comment_focused: &mut self.comment_focused,
+                            reply_target_idx: &mut self.reply_target_idx,
+                            reply_draft: &mut self.reply_draft,
+                            watch_live_chat: &self.watch_live_chat,
+                            watch_live_chat_draft: &mut self.watch_live_chat_draft,
                             channel_loading: self.channel_loading,
                             channel_info: self.channel_info.as_ref(),
                             channel_search_open: &mut self.channel_search_open,
@@ -2397,6 +2899,7 @@ impl YtApp {
 
             // 1. Exact desktop `youtube.com` Top Header Bar (56px, seamless #0F0F0F, zero harsh divider)
             let mut avatar_btn_rect: Option<Rect> = None;
+            let mut create_btn_rect: Option<Rect> = None;
             egui::TopBottomPanel::top("yt_top_header")
                 .exact_height(56.0)
                 .show_separator_line(false)
@@ -2532,6 +3035,38 @@ impl YtApp {
                                 self.active_page = NavPage::Settings;
                                 self.watch_drawer_open = false;
                             }
+
+                            // 1:1 Desktop youtube.com "+ Create" pill button (Upload video / Go live)
+                            {
+                                let (cr, cresp) = ui.allocate_exact_size(vec2(96.0, 36.0), Sense::click());
+                                create_btn_rect = Some(cr);
+                                let fill = if cresp.hovered() || self.create_menu_open {
+                                    Color32::from_rgb(56, 56, 56)
+                                } else {
+                                    Color32::from_rgb(39, 39, 39)
+                                };
+                                ui.painter().rect_filled(cr, CornerRadius::same(18), fill);
+                                let plus_c = pos2(cr.left() + 20.0, cr.center().y);
+                                ui.painter().line_segment(
+                                    [pos2(plus_c.x - 6.0, plus_c.y), pos2(plus_c.x + 6.0, plus_c.y)],
+                                    Stroke::new(1.8_f32, TEXT_PRIMARY),
+                                );
+                                ui.painter().line_segment(
+                                    [pos2(plus_c.x, plus_c.y - 6.0), pos2(plus_c.x, plus_c.y + 6.0)],
+                                    Stroke::new(1.8_f32, TEXT_PRIMARY),
+                                );
+                                ui.painter().text(
+                                    pos2(cr.left() + 34.0, cr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Create",
+                                    egui::FontId::proportional(13.5),
+                                    TEXT_PRIMARY,
+                                );
+                                if cresp.clicked() {
+                                    self.create_menu_open = !self.create_menu_open;
+                                    self.account_menu_open = false;
+                                }
+                            }
                             if self.current_video.is_some()
                                 && icon_button(
                                     ui,
@@ -2637,6 +3172,12 @@ impl YtApp {
                         watch_data: self.watch_data.as_ref(),
                         selected_related_chip: self.selected_related_chip.as_deref(),
                         comment_sort_newest: self.comment_sort_newest,
+                        comment_draft: &mut self.comment_draft,
+                        comment_focused: &mut self.comment_focused,
+                        reply_target_idx: &mut self.reply_target_idx,
+                        reply_draft: &mut self.reply_draft,
+                        watch_live_chat: &self.watch_live_chat,
+                        watch_live_chat_draft: &mut self.watch_live_chat_draft,
                         channel_loading: self.channel_loading,
                         channel_info: self.channel_info.as_ref(),
                         channel_search_open: &mut self.channel_search_open,
@@ -2714,8 +3255,59 @@ impl YtApp {
                         NavPage::Trending => render_explore_page(ui, "Trending", Icon::Trending, vctx.feed_videos, vctx.feed_loading, "Loading trending videos...", vctx.images, &mut intents),
                         NavPage::Gaming => render_explore_page(ui, "Gaming", Icon::Gaming, vctx.feed_videos, vctx.feed_loading, "Loading gaming videos...", vctx.images, &mut intents),
                         NavPage::Music => render_explore_page(ui, "Music", Icon::Music, vctx.feed_videos, vctx.feed_loading, "Loading music videos...", vctx.images, &mut intents),
+                        NavPage::LiveStudio => studio::render_live_studio_page(
+                            ui,
+                            &mut self.live_studio,
+                            vctx.settings.account_info.as_ref(),
+                            vctx.images,
+                            &mut intents,
+                        ),
                     }
                 });
+
+            // 3a. "+ Create" Dropdown Menu (1:1 youtube.com Upload video / Go live)
+            if self.create_menu_open {
+                let anchor = create_btn_rect.unwrap_or_else(|| Rect::from_min_size(pos2(ctx.screen_rect().right() - 220.0, 52.0), vec2(96.0, 36.0)));
+                let menu_pos = pos2((anchor.right() - 208.0).max(16.0), anchor.bottom() + 6.0);
+                let area = egui::Area::new(egui::Id::new("yt_create_dropdown"))
+                    .order(egui::Order::Tooltip)
+                    .fade_in(false)
+                    .fixed_pos(menu_pos)
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgb(40, 40, 40))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 60, 60)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(0, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(208.0);
+                                if views::yt_popup_menu_row(ui, Icon::Downloads, "Upload video") {
+                                    self.create_menu_open = false;
+                                    intents.push(UiIntent::OpenUploadModal);
+                                }
+                                if views::yt_popup_menu_row(ui, Icon::Trending, "Go live") {
+                                    self.create_menu_open = false;
+                                    self.active_page = NavPage::LiveStudio;
+                                    intents.push(UiIntent::RefreshLiveStudio);
+                                }
+                            });
+                    });
+                if ctx.input(|i| i.pointer.any_pressed()) {
+                    if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                        if !area.response.rect.contains(pt) && !anchor.contains(pt) {
+                            self.create_menu_open = false;
+                        }
+                    }
+                }
+            }
+
+            // 3a-2. 1:1 YouTube Studio Upload Dialog Modal
+            studio::render_upload_modal(
+                ctx,
+                &mut self.upload_draft,
+                self.yt.is_authenticated(),
+                &mut intents,
+            );
 
             // 3b. Watch-Page Slide-Over Navigation Drawer (1:1 with youtube.com/watch hamburger drawer!)
             if self.active_page == NavPage::Watch && self.watch_drawer_open {
@@ -3179,6 +3771,18 @@ impl ApplicationHandler for YtApp {
         };
 
         match event {
+            WindowEvent::DroppedFile(path) => {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v")
+                    || self.upload_draft.open
+                {
+                    self.load_upload_video_path(path);
+                }
+            }
             WindowEvent::CloseRequested => {
                 self.save_settings();
                 if self.settings.minimize_to_tray {

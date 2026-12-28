@@ -36,6 +36,7 @@ pub enum NavPage {
     Watch,
     Channel,
     Playlist,
+    LiveStudio,
     Settings,
 }
 
@@ -137,6 +138,18 @@ pub enum UiIntent {
     HardwarePlanChanged,
     ShortsStep(i32),
     PrefetchVideo(String),
+    PostComment(String),
+    PostCommentReply { comment_idx: usize, text: String },
+    ToggleCommentLike { comment_idx: usize, is_like: bool },
+    ToggleCommentReplies(usize),
+    SendWatchLiveChat(String),
+    SendStudioLiveChat(String),
+    OpenUploadModal,
+    PickUploadVideoFile,
+    PickUploadThumbnailFile,
+    StartVideoUpload,
+    RefreshLiveStudio,
+    OpenExternalUrl(String),
 }
 
 pub struct ViewCtx<'a> {
@@ -196,11 +209,17 @@ pub struct ViewCtx<'a> {
     pub search_loading_more: bool,
     pub search_results: Option<&'a SearchResults>,
 
-    // Watch / Comments state
+    // Watch / Comments / Live Chat state
     pub watch_loading: bool,
     pub watch_data: Option<&'a WatchPageData>,
     pub selected_related_chip: Option<&'a str>,
     pub comment_sort_newest: bool,
+    pub comment_draft: &'a mut String,
+    pub comment_focused: &'a mut bool,
+    pub reply_target_idx: &'a mut Option<usize>,
+    pub reply_draft: &'a mut String,
+    pub watch_live_chat: &'a [crate::model::LiveChatMessage],
+    pub watch_live_chat_draft: &'a mut String,
 
     pub channel_loading: bool,
     pub channel_info: Option<&'a ChannelInfo>,
@@ -2026,19 +2045,117 @@ fn render_watch_metadata_and_comments(
             intents.push(UiIntent::ToggleCommentSort);
         }
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
+
+    // 1:1 YouTube Desktop "Add a comment..." Composer (40x40 user avatar + bottom-border input + Cancel / Comment blue pill!)
+    {
+        let acct = v.settings.account_info.as_ref();
+        let my_av = acct
+            .and_then(|a| a.avatar_url.as_deref())
+            .and_then(|u| v.images.get_or_load_row(None, Some(u)));
+        let my_name = acct.map(|a| a.name.as_str()).unwrap_or("You");
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let _ = draw_avatar_circle(ui, my_av.as_ref(), 40.0, my_name);
+            ui.vertical(|ui| {
+                let input_w = (width - 58.0).max(200.0);
+                ui.set_width(input_w);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(v.comment_draft)
+                        .frame(false)
+                        .desired_width(input_w)
+                        .hint_text("Add a comment..."),
+                );
+                if resp.gained_focus() || resp.has_focus() {
+                    *v.comment_focused = true;
+                }
+                let line_col = if resp.has_focus() {
+                    Color32::from_rgb(241, 241, 241)
+                } else {
+                    Color32::from_rgb(63, 63, 63)
+                };
+                let line_w = if resp.has_focus() { 2.0_f32 } else { 1.0_f32 };
+                let y = resp.rect.bottom() + 4.0;
+                ui.painter().line_segment(
+                    [pos2(resp.rect.left(), y), pos2(resp.rect.left() + input_w, y)],
+                    Stroke::new(line_w, line_col),
+                );
+
+                let enter_submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if *v.comment_focused || !v.comment_draft.is_empty() {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        // Quick emoji strip
+                        for em in ["😀", "🔥", "❤️", "😂", "👍", "💯"] {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(em).size(14.0))
+                                        .fill(Color32::TRANSPARENT)
+                                        .min_size(vec2(26.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                v.comment_draft.push_str(em);
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_post = !v.comment_draft.trim().is_empty();
+                            let post_btn = egui::Button::new(
+                                RichText::new("Comment")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if can_post {
+                                        Color32::from_rgb(15, 15, 15)
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_post {
+                                Color32::from_rgb(62, 166, 255)
+                            } else {
+                                BG_CHIP
+                            })
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(vec2(92.0, 36.0));
+                            if ui.add_enabled(can_post, post_btn).clicked() || (enter_submit && can_post) {
+                                let txt = v.comment_draft.trim().to_string();
+                                v.comment_draft.clear();
+                                *v.comment_focused = false;
+                                intents.push(UiIntent::PostComment(txt));
+                            }
+                            ui.add_space(8.0);
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Cancel").size(13.5).strong().color(TEXT_PRIMARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(vec2(72.0, 36.0));
+                            if ui.add(cancel_btn).clicked() {
+                                v.comment_draft.clear();
+                                *v.comment_focused = false;
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+    ui.add_space(20.0);
 
     if v.watch_loading {
         ui.label(RichText::new("Loading comments...").size(13.0).color(TEXT_SECONDARY));
     } else if let Some(wd) = v.watch_data {
         if wd.comments.is_empty() {
-            ui.label(RichText::new("No comments loaded for this video.").size(13.0).color(TEXT_MUTED));
+            ui.label(RichText::new("No comments yet. Be the first to comment!").size(13.0).color(TEXT_MUTED));
         } else {
-            let mut list: Vec<&crate::model::VideoComment> = wd.comments.iter().take(40).collect();
+            let mut order: Vec<usize> = (0..wd.comments.len().min(40)).collect();
             if v.comment_sort_newest {
-                list.reverse();
+                order.reverse();
             }
-            for c in list {
+            for idx in order {
+                let c = &wd.comments[idx];
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let av = v.images.get_or_load_row(None, c.author_avatar_url.as_deref());
@@ -2063,19 +2180,168 @@ fn render_watch_metadata_and_comments(
                         });
                         ui.add(egui::Label::new(RichText::new(&c.text).size(13.5).color(TEXT_PRIMARY)).wrap());
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let (lr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                            paint_icon(ui.painter(), lr.center(), 13.5, Icon::ThumbUp, TEXT_SECONDARY);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (lr, lresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                            if lresp.hovered() {
+                                ui.painter().circle_filled(lr.center(), 14.0, BG_CHIP);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                lr.center(),
+                                14.0,
+                                if c.is_liked { Icon::ThumbUpFilled } else { Icon::ThumbUp },
+                                if c.is_liked { Color32::WHITE } else { TEXT_PRIMARY },
+                            );
+                            if lresp.clicked() {
+                                intents.push(UiIntent::ToggleCommentLike { comment_idx: idx, is_like: true });
+                            }
                             if !c.like_count.is_empty() {
                                 ui.label(RichText::new(&c.like_count).size(12.0).color(TEXT_SECONDARY));
                             }
-                            let (dr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                            paint_icon(ui.painter(), dr.center(), 13.5, Icon::ThumbDown, TEXT_SECONDARY);
-                            if let Some(ref rep) = c.reply_count {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(rep).size(12.5).strong().color(GREEN_OK));
+                            let (dr, dresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                            if dresp.hovered() {
+                                ui.painter().circle_filled(dr.center(), 14.0, BG_CHIP);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                dr.center(),
+                                14.0,
+                                if c.is_disliked { Icon::ThumbDownFilled } else { Icon::ThumbDown },
+                                if c.is_disliked { Color32::WHITE } else { TEXT_PRIMARY },
+                            );
+                            if dresp.clicked() {
+                                intents.push(UiIntent::ToggleCommentLike { comment_idx: idx, is_like: false });
+                            }
+                            let reply_btn = egui::Button::new(
+                                RichText::new("Reply").size(12.0).strong().color(TEXT_PRIMARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(vec2(52.0, 28.0));
+                            if ui.add(reply_btn).clicked() {
+                                if *v.reply_target_idx == Some(idx) {
+                                    *v.reply_target_idx = None;
+                                    v.reply_draft.clear();
+                                } else {
+                                    *v.reply_target_idx = Some(idx);
+                                    v.reply_draft.clear();
+                                }
                             }
                         });
+
+                        // Inline 1:1 Reply Composer under this comment
+                        if *v.reply_target_idx == Some(idx) {
+                            ui.add_space(6.0);
+                            let acct = v.settings.account_info.as_ref();
+                            let my_av = acct
+                                .and_then(|a| a.avatar_url.as_deref())
+                                .and_then(|u| v.images.get_or_load_row(None, Some(u)));
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let _ = draw_avatar_circle(
+                                    ui,
+                                    my_av.as_ref(),
+                                    24.0,
+                                    acct.map(|a| a.name.as_str()).unwrap_or("You"),
+                                );
+                                ui.vertical(|ui| {
+                                    let rw = (width - 104.0).max(180.0);
+                                    let rresp = ui.add(
+                                        egui::TextEdit::singleline(v.reply_draft)
+                                            .frame(false)
+                                            .desired_width(rw)
+                                            .hint_text("Add a reply..."),
+                                    );
+                                    let ry = rresp.rect.bottom() + 3.0;
+                                    ui.painter().line_segment(
+                                        [pos2(rresp.rect.left(), ry), pos2(rresp.rect.left() + rw, ry)],
+                                        Stroke::new(1.5_f32, Color32::from_rgb(200, 200, 200)),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let can_rep = !v.reply_draft.trim().is_empty();
+                                        let enter_rep = rresp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("Cancel").size(12.5).strong().color(TEXT_PRIMARY))
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .corner_radius(CornerRadius::same(16)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *v.reply_target_idx = None;
+                                            v.reply_draft.clear();
+                                        }
+                                        let rb = egui::Button::new(
+                                            RichText::new("Reply")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(if can_rep { Color32::from_rgb(15, 15, 15) } else { TEXT_MUTED }),
+                                        )
+                                        .fill(if can_rep { Color32::from_rgb(62, 166, 255) } else { BG_CHIP })
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(vec2(68.0, 30.0));
+                                        if ui.add_enabled(can_rep, rb).clicked() || (enter_rep && can_rep) {
+                                            let rtxt = v.reply_draft.trim().to_string();
+                                            v.reply_draft.clear();
+                                            *v.reply_target_idx = None;
+                                            intents.push(UiIntent::PostCommentReply {
+                                                comment_idx: idx,
+                                                text: rtxt,
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        }
+
+                        // Expandable Replies toggle & indented reply list
+                        let has_replies_btn = c.reply_count.is_some() || !c.replies.is_empty();
+                        if has_replies_btn {
+                            let rep_lbl = if c.replies_loading {
+                                "Loading replies...".to_string()
+                            } else {
+                                let arrow = if c.replies_expanded { "▴" } else { "▾" };
+                                let txt = c.reply_count.clone().unwrap_or_else(|| {
+                                    if c.replies.len() == 1 {
+                                        "1 reply".to_string()
+                                    } else {
+                                        format!("{} replies", c.replies.len())
+                                    }
+                                });
+                                format!("{arrow}  {txt}")
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(rep_lbl).size(13.0).strong().color(Color32::from_rgb(62, 166, 255)))
+                                        .fill(Color32::TRANSPARENT)
+                                        .corner_radius(CornerRadius::same(16)),
+                                )
+                                .clicked()
+                            {
+                                intents.push(UiIntent::ToggleCommentReplies(idx));
+                            }
+                            if c.replies_expanded {
+                                for rep in &c.replies {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        let rav = v.images.get_or_load_row(None, rep.author_avatar_url.as_deref());
+                                        let _ = draw_avatar_circle(ui, rav.as_ref(), 24.0, &rep.author);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((width - 104.0).max(160.0));
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&rep.author).size(12.5).strong().color(TEXT_PRIMARY));
+                                                if !rep.published_text.is_empty() {
+                                                    ui.label(RichText::new(&rep.published_text).size(11.5).color(TEXT_SECONDARY));
+                                                }
+                                            });
+                                            ui.add(egui::Label::new(RichText::new(&rep.text).size(13.0).color(TEXT_PRIMARY)).wrap());
+                                        });
+                                    });
+                                }
+                            }
+                        }
                     });
                 });
                 ui.add_space(16.0);
@@ -2227,6 +2493,24 @@ fn render_watch_up_next(ui: &mut Ui, width: f32, v: &mut ViewCtx<'_>, intents: &
                     });
             });
         ui.add_space(14.0);
+    }
+
+    // 1:1 Watch Page Live Chat Card above Related Videos whenever watching a Live Stream!
+    if let Some(wd) = v.watch_data {
+        if wd.live_chat_continuation.is_some() || wd.video.is_live || !v.watch_live_chat.is_empty() {
+            crate::ui::studio::render_live_chat_panel(
+                ui,
+                width,
+                460.0,
+                v.watch_live_chat,
+                v.watch_live_chat_draft,
+                v.settings.account_info.as_ref(),
+                v.images,
+                false,
+                intents,
+            );
+            ui.add_space(16.0);
+        }
     }
 
     let Some(wd) = v.watch_data else {
@@ -6114,6 +6398,12 @@ mod headless_visual_audit {
                                 watch_data: wd,
                                 selected_related_chip: None,
                                 comment_sort_newest: false,
+                                comment_draft: &mut String::new(),
+                                comment_focused: &mut false,
+                                reply_target_idx: &mut None,
+                                reply_draft: &mut String::new(),
+                                watch_live_chat: &[],
+                                watch_live_chat_draft: &mut String::new(),
                                 channel_loading: false,
                                 channel_info: ch,
                                 channel_search_open: &mut ch_s_open,

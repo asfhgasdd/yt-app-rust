@@ -110,8 +110,14 @@ impl AuthSession {
         })
     }
 
-    /// Generate YouTube Music `Authorization` header (`SAPISIDHASH` + `1PHASH` + `3PHASH`).
+    /// Generate YouTube `Authorization` header (`SAPISIDHASH` + `1PHASH` + `3PHASH`) for `YT_ORIGIN`.
     pub fn authorization_header(&self) -> String {
+        self.authorization_header_for_origin(YT_ORIGIN)
+    }
+
+    /// Generate `Authorization` header (`SAPISIDHASH` + `1PHASH` + `3PHASH`) for any YouTube origin
+    /// (e.g., `https://studio.youtube.com` for video uploads & Live Control Room).
+    pub fn authorization_header_for_origin(&self, origin: &str) -> String {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -120,20 +126,20 @@ impl AuthSession {
         let mut parts = vec![format!(
             "SAPISIDHASH {}_{}",
             ts,
-            compute_sapisid_sha1(ts, &self.sapisid, YT_ORIGIN)
+            compute_sapisid_sha1(ts, &self.sapisid, origin)
         )];
         if let Some(ref s1) = self.sapisid_1p {
             parts.push(format!(
                 "SAPISID1PHASH {}_{}",
                 ts,
-                compute_sapisid_sha1(ts, s1, YT_ORIGIN)
+                compute_sapisid_sha1(ts, s1, origin)
             ));
         }
         if let Some(ref s3) = self.sapisid_3p {
             parts.push(format!(
                 "SAPISID3PHASH {}_{}",
                 ts,
-                compute_sapisid_sha1(ts, s3, YT_ORIGIN)
+                compute_sapisid_sha1(ts, s3, origin)
             ));
         }
         parts.join(" ")
