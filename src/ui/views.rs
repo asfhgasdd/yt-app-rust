@@ -169,6 +169,7 @@ pub struct ViewCtx<'a> {
     pub pos_secs: f64,
     pub dur_secs: f64,
     pub video_loading: bool,
+    pub video_buffered_frac: f32,
     pub video_texture: Option<&'a TextureHandle>,
     pub video_stats: Option<&'a ActiveVideoStats>,
     pub video_bundle: Option<&'a VideoStreamBundle>,
@@ -235,6 +236,66 @@ pub struct ViewCtx<'a> {
     pub download_dir_draft: &'a mut String,
     pub auth_busy: bool,
     pub auth_status: Option<&'a (bool, String)>,
+}
+
+/// Paints YouTube's authentic centered white indeterminate spinning circle (`.ytp-spinner`).
+fn paint_youtube_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, time_secs: f64) {
+    let t = time_secs as f32;
+    let base_angle = t * std::f32::consts::TAU * 0.78;
+    // Breathing Material/YouTube arc sweep between ~55 deg and ~260 deg
+    let sweep = 0.95 + 3.55 * (0.5 + 0.5 * (t * 2.6).sin());
+    let segs = 32usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = base_angle + sweep * (i as f32 / segs as f32);
+        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+    p.add(egui::Shape::line(
+        pts,
+        Stroke::new(4.2_f32, Color32::from_rgba_unmultiplied(238, 238, 238, 235)),
+    ));
+}
+
+/// Paints YouTube's signature played progress bar with smooth Red (`#FF0033`) -> Pink/Magenta (`#FF1A75`)
+/// color transition approaching the scrubber head!
+fn paint_yt_played_gradient_bar(
+    p: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    bar_left: f32,
+    bar_fx: f32,
+    ty: f32,
+    bar_h: f32,
+    radius: u8,
+) {
+    if x1 <= x0 + 0.2 {
+        return;
+    }
+    let total_played = (bar_fx - bar_left).max(1.0);
+    let steps = 8usize;
+    let seg_w = (x1 - x0) / steps as f32;
+    for i in 0..steps {
+        let sx0 = x0 + i as f32 * seg_w;
+        let sx1 = if i + 1 == steps { x1 } else { sx0 + seg_w + 0.4 };
+        let mid_u = (((sx0 + sx1) * 0.5 - bar_left) / total_played).clamp(0.0, 1.0);
+        // Smooth transition from #FF0033 -> #FF1A75 over the final 35% of the played bar
+        let g_t = ((mid_u - 0.65) / 0.35).clamp(0.0, 1.0);
+        let r = 255u8;
+        let g = (g_t * 28.0).round() as u8;
+        let b = (51.0 + g_t * 72.0).round() as u8;
+        let cr = if i == 0 {
+            CornerRadius { nw: radius, sw: radius, ne: 0, se: 0 }
+        } else if i + 1 == steps {
+            CornerRadius { nw: 0, sw: 0, ne: radius, se: radius }
+        } else {
+            CornerRadius::ZERO
+        };
+        p.rect_filled(
+            Rect::from_min_max(pos2(sx0, ty - bar_h * 0.5), pos2(sx1, ty + bar_h * 0.5)),
+            cr,
+            Color32::from_rgb(r, g, b),
+        );
+    }
 }
 
 /// Paints a smooth multi-band vertical gradient scrim (zero harsh horizontal edge!).
@@ -971,18 +1032,8 @@ pub fn render_video_player_box(
     }
 
     if v.video_loading {
-        let bar_y = vrect.bottom() - 4.0;
-        let t = (ui.ctx().input(|i| i.time) as f32 * 1.4).fract();
-        let seg_w = vrect.width() * 0.30;
-        let x0 = (vrect.left() + t * (vrect.width() + seg_w) - seg_w).max(vrect.left());
-        let x1 = (x0 + seg_w).min(vrect.right());
-        if x1 > x0 {
-            p.rect_filled(
-                Rect::from_min_max(pos2(x0, bar_y), pos2(x1, vrect.bottom())),
-                CornerRadius::ZERO,
-                YT_RED,
-            );
-        }
+        let t = ui.ctx().input(|i| i.time);
+        paint_youtube_spinner(p, vrect.center(), 24.0, t);
         ui.ctx().request_repaint();
     }
 
@@ -1161,7 +1212,14 @@ pub fn render_video_player_box(
             0.0
         };
         let fx = bar_r.left() + bar_r.width() * frac;
+        let buf_frac = v.video_buffered_frac.max(frac).clamp(0.0, 1.0);
+        let buf_x = bar_r.left() + bar_r.width() * buf_frac;
         let hover_pt = ui.ctx().input(|i| i.pointer.hover_pos());
+        let hover_x_opt = if bar_active {
+            hover_pt.map(|pt| pt.x.clamp(bar_r.left(), bar_r.right()))
+        } else {
+            None
+        };
         let hover_secs_opt = if bar_active && v.dur_secs > 0.1 {
             hover_pt.map(|pt| {
                 let f = ((pt.x - bar_r.left()) / bar_r.width().max(1.0)).clamp(0.0, 1.0);
@@ -1173,7 +1231,8 @@ pub fn render_video_player_box(
 
         let chapters = v.watch_data.map(|wd| wd.chapters.as_slice()).unwrap_or(&[]);
         if chapters.len() >= 2 && v.dur_secs > 1.0 {
-            // Segmented chapter bars with crisp 2.5px gaps (and active hovered segment pop!)
+            // Segmented chapter bars with crisp 2.5px gaps, buffered light-gray load bar, hover highlight,
+            // and YouTube's signature Red -> Magenta gradient played bar!
             let gap = 2.5_f32;
             for (ci, ch) in chapters.iter().enumerate() {
                 let s0 = (ch.start_secs / v.dur_secs).clamp(0.0, 1.0) as f32;
@@ -1193,34 +1252,69 @@ pub fn render_video_player_box(
                     })
                     .unwrap_or(false);
                 let seg_h = if seg_hovered { 6.5 } else { base_bh };
+                // 1. Unloaded dark track
                 p.rect_filled(
                     Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(x1, ty + seg_h * 0.5)),
                     CornerRadius::same(1),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if seg_hovered { 115 } else { 72 }),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 52),
                 );
+                // 2. Loaded / buffered light-gray track
+                let bx1 = buf_x.clamp(x0, x1);
+                if bx1 > x0 {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(bx1, ty + seg_h * 0.5)),
+                        CornerRadius::same(1),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 118),
+                    );
+                }
+                // 3. Hover preview highlight
+                if let Some(hx) = hover_x_opt {
+                    let hx1 = hx.clamp(x0, x1);
+                    if hx1 > x0 {
+                        p.rect_filled(
+                            Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(hx1, ty + seg_h * 0.5)),
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                        );
+                    }
+                }
+                // 4. Played red->magenta gradient bar
                 let fill_x1 = fx.clamp(x0, x1);
                 if fill_x1 > x0 {
-                    p.rect_filled(
-                        Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(fill_x1, ty + seg_h * 0.5)),
-                        CornerRadius::same(1),
-                        YT_RED,
-                    );
+                    paint_yt_played_gradient_bar(p, x0, fill_x1, bar_r.left(), fx, ty, seg_h, 1);
                 }
             }
         } else {
+            // 1. Unloaded dark track
             p.rect_filled(
                 Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(bar_r.right(), ty + base_bh * 0.5)),
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 72),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 52),
             );
-            p.rect_filled(
-                Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(fx, ty + base_bh * 0.5)),
-                CornerRadius::same(2),
-                YT_RED,
-            );
+            // 2. Loaded / buffered light-gray portion (exact YouTube buffered bar!)
+            if buf_x > bar_r.left() {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(buf_x, ty + base_bh * 0.5)),
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 118),
+                );
+            }
+            // 3. Hover preview highlight
+            if let Some(hx) = hover_x_opt {
+                if hx > bar_r.left() {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(hx, ty + base_bh * 0.5)),
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                    );
+                }
+            }
+            // 4. Played red->magenta gradient bar
+            paint_yt_played_gradient_bar(p, bar_r.left(), fx, bar_r.left(), fx, ty, base_bh, 2);
         }
 
-        p.circle_filled(pos2(fx, ty), if bar_active { 6.5 } else { 5.0 }, YT_RED);
+        let dot_col = if frac > 0.02 { Color32::from_rgb(255, 20, 100) } else { YT_RED };
+        p.circle_filled(pos2(fx, ty), if bar_active { 6.5 } else { 5.0 }, dot_col);
         if (seek_resp.clicked() || seek_resp.dragged()) && v.dur_secs > 0.1 {
             if let Some(pt) = seek_resp.interact_pointer_pos() {
                 let f = ((pt.x - bar_r.left()) / bar_r.width().max(1.0)).clamp(0.0, 1.0);
@@ -3556,18 +3650,8 @@ fn render_shorts_player_box(
     }
 
     if v.video_loading {
-        let bar_y = vrect.bottom() - 3.5;
-        let t = (ui.ctx().input(|i| i.time) as f32 * 1.4).fract();
-        let seg_w = vrect.width() * 0.34;
-        let x0 = (vrect.left() + t * (vrect.width() + seg_w) - seg_w).max(vrect.left());
-        let x1 = (x0 + seg_w).min(vrect.right());
-        if x1 > x0 {
-            p.rect_filled(
-                Rect::from_min_max(pos2(x0, bar_y), pos2(x1, vrect.bottom())),
-                CornerRadius::ZERO,
-                YT_RED,
-            );
-        }
+        let t = ui.ctx().input(|i| i.time);
+        paint_youtube_spinner(p, vrect.center(), 22.0, t);
         ui.ctx().request_repaint();
     }
 
@@ -6596,6 +6680,7 @@ mod headless_visual_audit {
                                 pos_secs: 42.0,
                                 dur_secs: 300.0,
                                 video_loading: false,
+                                video_buffered_frac: 0.45,
                                 video_texture: None,
                                 video_stats: Some(&fake_stats),
                                 video_bundle: None,

@@ -2,7 +2,7 @@ use parking_lot::{Condvar, Mutex};
 use reqwest::header::{RANGE, USER_AGENT};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
@@ -147,6 +147,7 @@ pub struct HttpRangeMediaSource {
     max_cached_chunks: usize,
     prefetch_ahead: u64,
     store: Arc<(Mutex<ChunkStore>, Condvar)>,
+    buffered_frac_bits: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -262,7 +263,8 @@ impl HttpRangeMediaSource {
             Condvar::new(),
         ));
 
-        Self {
+        let buffered_frac_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let src = Self {
             client,
             rt,
             url,
@@ -272,8 +274,20 @@ impl HttpRangeMediaSource {
             max_cached_chunks,
             prefetch_ahead,
             store,
+            buffered_frac_bits,
             cancel,
-        }
+        };
+        src.update_buffered_metric();
+        src
+    }
+
+    pub fn buffered_fraction_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.buffered_frac_bits)
+    }
+
+    fn update_buffered_metric(&self) {
+        let st = self.store.0.lock();
+        update_buffered_atomic(&st, self.chunk_size, &self.buffered_frac_bits);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -424,6 +438,7 @@ impl HttpRangeMediaSource {
         let url = self.url.clone();
         let ua = self.user_agent.clone();
         let store = Arc::clone(&self.store);
+        let buffered_frac_bits = Arc::clone(&self.buffered_frac_bits);
         let cancel = Arc::clone(&self.cancel);
         let chunk_size = self.chunk_size;
         let max_cached_chunks = self.max_cached_chunks;
@@ -465,6 +480,7 @@ impl HttpRangeMediaSource {
                     }
                     st.chunks.insert(chunk_idx, assembled);
                     touch_chunk_lru(&mut st.lru, chunk_idx);
+                    update_buffered_atomic(&st, chunk_size, &buffered_frac_bits);
                 }
                 Err(e) => {
                     st.errors.insert(chunk_idx, (e.kind(), e.to_string()));
@@ -473,6 +489,23 @@ impl HttpRangeMediaSource {
             cv.notify_all();
         });
     }
+}
+
+fn update_buffered_atomic(st: &ChunkStore, chunk_size: u64, out: &AtomicU32) {
+    if st.total_len == 0 {
+        return;
+    }
+    let mut hi = st.active_chunk;
+    while st.chunks.contains_key(&(hi + 1)) {
+        hi += 1;
+    }
+    let end_byte = if st.chunks.contains_key(&hi) {
+        ((hi + 1) * chunk_size).min(st.total_len)
+    } else {
+        (st.active_chunk * chunk_size).min(st.total_len)
+    };
+    let frac = (end_byte as f32 / st.total_len as f32).clamp(0.0, 1.0);
+    out.store(frac.to_bits(), Ordering::Relaxed);
 }
 
 fn touch_chunk_lru(lru: &mut VecDeque<u64>, chunk_idx: u64) {

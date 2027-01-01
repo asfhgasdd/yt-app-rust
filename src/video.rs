@@ -91,6 +91,7 @@ pub struct VideoEngine {
     hdr_mode_u8: Arc<AtomicU8>,
     latest_frame: Arc<Mutex<Option<SharedVideoFrame>>>,
     active_stats: Arc<Mutex<Option<ActiveVideoStats>>>,
+    buffered_frac_bits: Arc<AtomicU32>,
     active: Arc<AtomicBool>,
     texture: Option<TextureHandle>,
     uploaded_seq: u64,
@@ -112,6 +113,7 @@ impl VideoEngine {
         let hdr_mode_u8 = Arc::new(AtomicU8::new(0));
         let latest_frame = Arc::new(Mutex::new(None));
         let active_stats = Arc::new(Mutex::new(None));
+        let buffered_frac_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let active = Arc::new(AtomicBool::new(false));
 
         let g = Arc::clone(&generation);
@@ -126,13 +128,14 @@ impl VideoEngine {
         let hm = Arc::clone(&hdr_mode_u8);
         let lf = Arc::clone(&latest_frame);
         let st = Arc::clone(&active_stats);
+        let bf = Arc::clone(&buffered_frac_bits);
         let act = Arc::clone(&active);
 
         let worker = thread::Builder::new()
             .name("yt-video-engine".into())
             .spawn(move || {
                 pin_current_thread_to_efficiency(&hw);
-                video_worker_loop(cmd_rx, http, rt, g, c, pos, play, tw, th, um, vs, cs, hm, lf, st, act);
+                video_worker_loop(cmd_rx, http, rt, g, c, pos, play, tw, th, um, vs, cs, hm, lf, st, bf, act);
             })
             .expect("Failed spawning video thread");
 
@@ -150,6 +153,7 @@ impl VideoEngine {
             hdr_mode_u8,
             latest_frame,
             active_stats,
+            buffered_frac_bits,
             active,
             texture: None,
             uploaded_seq: 0,
@@ -263,6 +267,10 @@ impl VideoEngine {
 
     pub fn active_stats(&self) -> Option<ActiveVideoStats> {
         self.active_stats.lock().clone()
+    }
+
+    pub fn buffered_fraction(&self) -> f32 {
+        f32::from_bits(self.buffered_frac_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     /// Clone a lightweight `Arc` handle to the latest decoded frame for the PiP window (zero pixel copy!).
@@ -414,6 +422,7 @@ fn video_worker_loop(
     hdr_mode_u8: Arc<AtomicU8>,
     latest_frame: Arc<Mutex<Option<SharedVideoFrame>>>,
     active_stats: Arc<Mutex<Option<ActiveVideoStats>>>,
+    buffered_frac_bits: Arc<AtomicU32>,
     active_flag: Arc<AtomicBool>,
 ) {
     let mut active: Option<ActiveBackend> = None;
@@ -783,6 +792,7 @@ fn video_worker_loop(
                 fps_window_count,
                 ..
             } => {
+                buffered_frac_bits.store(decoder.buffered_fraction().to_bits(), Ordering::Relaxed);
                 if queued_frame.is_none() && !decoder.eof {
                     let gp = read_gpu_params();
                     match decoder.read_next_frame(&gp) {

@@ -18,7 +18,7 @@ use egui::{Color32, ColorImage};
 use parking_lot::Mutex;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 use symphonia::core::io::MediaSource;
 use windows::core::{implement, Error, Interface, Result as WinResult, GUID, HSTRING, PROPVARIANT};
@@ -204,6 +204,7 @@ pub struct MfGpuDecoder {
     row_scratch: Vec<u32>,
     adapter_index: Option<u32>,
     vendor: GpuVendor,
+    buffered_frac_bits: Option<Arc<AtomicU32>>,
     output_is_nv12_or_p010: bool,
     pub is_hdr_stream: bool,
     pub width: u32,
@@ -212,6 +213,13 @@ pub struct MfGpuDecoder {
 }
 
 impl MfGpuDecoder {
+    pub fn buffered_fraction(&self) -> f32 {
+        self.buffered_frac_bits
+            .as_ref()
+            .map(|a| f32::from_bits(a.load(Ordering::Relaxed)).clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    }
+
     /// Extract the warm D3D11 device, DXGI manager, VideoProcessor, and staging buffers
     /// when switching directly to another video/Short (0 ms GPU re-init, while Stop still
     /// drops everything to keep idle VRAM at 0 MB!).
@@ -315,6 +323,7 @@ impl MfGpuDecoder {
                 Ok(s) => s,
                 Err(e) => return Err((e, Some(ctx))),
             };
+            let buffered_frac_bits = Some(range_src.buffered_fraction_handle());
             let total_len = range_src
                 .byte_len()
                 .unwrap_or(stream.content_length.unwrap_or(0));
@@ -374,6 +383,7 @@ impl MfGpuDecoder {
                 stream.height,
                 stream.is_hdr,
                 start_pos_ms,
+                buffered_frac_bits,
             )
         }
     }
@@ -402,7 +412,7 @@ impl MfGpuDecoder {
                 adapter_index,
                 vendor,
             };
-            Self::finish_open_with_ctx(ctx, reader, 1920, 1080, false, start_pos_ms)
+            Self::finish_open_with_ctx(ctx, reader, 1920, 1080, false, start_pos_ms, None)
                 .map_err(|(e, _)| e)
         }
     }
@@ -415,6 +425,7 @@ impl MfGpuDecoder {
         fallback_h: u32,
         is_hdr_stream: bool,
         start_pos_ms: u64,
+        buffered_frac_bits: Option<Arc<AtomicU32>>,
     ) -> Result<Self, (String, Option<ReusableGpuCtx>)> {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         if let Err(e) = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true) {
@@ -460,6 +471,7 @@ impl MfGpuDecoder {
             row_scratch: ctx.row_scratch,
             adapter_index: ctx.adapter_index,
             vendor: ctx.vendor,
+            buffered_frac_bits,
             output_is_nv12_or_p010,
             is_hdr_stream,
             width,
