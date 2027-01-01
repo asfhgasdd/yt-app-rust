@@ -1252,13 +1252,13 @@ pub fn render_video_player_box(
                     })
                     .unwrap_or(false);
                 let seg_h = if seg_hovered { 6.5 } else { base_bh };
-                // 1. Unloaded dark track
+                // 1. Unloaded very dark charcoal track (high contrast vs buffered gray!)
                 p.rect_filled(
                     Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(x1, ty + seg_h * 0.5)),
                     CornerRadius::same(1),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 26),
                 );
-                // 2. Loaded / buffered light-gray track
+                // 2. Loaded / buffered medium-gray track
                 let bx1 = buf_x.clamp(x0, x1);
                 if bx1 > x0 {
                     p.rect_filled(
@@ -1267,14 +1267,14 @@ pub fn render_video_player_box(
                         Color32::from_rgba_unmultiplied(255, 255, 255, 118),
                     );
                 }
-                // 3. Hover preview highlight
+                // 3. Subtle hover preview highlight
                 if let Some(hx) = hover_x_opt {
                     let hx1 = hx.clamp(x0, x1);
                     if hx1 > x0 {
                         p.rect_filled(
                             Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(hx1, ty + seg_h * 0.5)),
                             CornerRadius::same(1),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 64),
                         );
                     }
                 }
@@ -1285,13 +1285,13 @@ pub fn render_video_player_box(
                 }
             }
         } else {
-            // 1. Unloaded dark track
+            // 1. Unloaded very dark charcoal track (high contrast vs buffered gray!)
             p.rect_filled(
                 Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(bar_r.right(), ty + base_bh * 0.5)),
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             );
-            // 2. Loaded / buffered light-gray portion (exact YouTube buffered bar!)
+            // 2. Loaded / buffered medium-gray portion (exact YouTube buffered bar!)
             if buf_x > bar_r.left() {
                 p.rect_filled(
                     Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(buf_x, ty + base_bh * 0.5)),
@@ -1299,13 +1299,13 @@ pub fn render_video_player_box(
                     Color32::from_rgba_unmultiplied(255, 255, 255, 118),
                 );
             }
-            // 3. Hover preview highlight
+            // 3. Subtle hover preview highlight
             if let Some(hx) = hover_x_opt {
                 if hx > bar_r.left() {
                     p.rect_filled(
                         Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(hx, ty + base_bh * 0.5)),
                         CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 64),
                     );
                 }
             }
