@@ -272,7 +272,7 @@ fn paint_yt_played_gradient_bar(
         return;
     }
     let total_played = (bar_fx - bar_left).max(1.0);
-    let steps = 8usize;
+    let steps = 32usize;
     let seg_w = (x1 - x0) / steps as f32;
     for i in 0..steps {
         let sx0 = x0 + i as f32 * seg_w;
@@ -1252,11 +1252,11 @@ pub fn render_video_player_box(
                     })
                     .unwrap_or(false);
                 let seg_h = if seg_hovered { 6.5 } else { base_bh };
-                // 1. Unloaded very dark charcoal track (high contrast vs buffered gray!)
+                // 1. Unloaded dark charcoal track (stays dark gray even over bright video frames!)
                 p.rect_filled(
                     Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(x1, ty + seg_h * 0.5)),
                     CornerRadius::same(1),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                    Color32::from_rgba_unmultiplied(36, 36, 36, 215),
                 );
                 // 2. Loaded / buffered medium-gray track
                 let bx1 = buf_x.clamp(x0, x1);
@@ -1264,7 +1264,7 @@ pub fn render_video_player_box(
                     p.rect_filled(
                         Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(bx1, ty + seg_h * 0.5)),
                         CornerRadius::same(1),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 118),
+                        Color32::from_rgba_unmultiplied(132, 132, 132, 225),
                     );
                 }
                 // 3. Subtle hover preview highlight
@@ -1274,7 +1274,7 @@ pub fn render_video_player_box(
                         p.rect_filled(
                             Rect::from_min_max(pos2(x0, ty - seg_h * 0.5), pos2(hx1, ty + seg_h * 0.5)),
                             CornerRadius::same(1),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+                            Color32::from_rgba_unmultiplied(180, 180, 180, 110),
                         );
                     }
                 }
@@ -1285,18 +1285,18 @@ pub fn render_video_player_box(
                 }
             }
         } else {
-            // 1. Unloaded very dark charcoal track (high contrast vs buffered gray!)
+            // 1. Unloaded dark charcoal track (stays dark gray even over bright video frames!)
             p.rect_filled(
                 Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(bar_r.right(), ty + base_bh * 0.5)),
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                Color32::from_rgba_unmultiplied(36, 36, 36, 215),
             );
             // 2. Loaded / buffered medium-gray portion (exact YouTube buffered bar!)
             if buf_x > bar_r.left() {
                 p.rect_filled(
                     Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(buf_x, ty + base_bh * 0.5)),
                     CornerRadius::same(2),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 118),
+                    Color32::from_rgba_unmultiplied(132, 132, 132, 225),
                 );
             }
             // 3. Subtle hover preview highlight
@@ -1305,7 +1305,7 @@ pub fn render_video_player_box(
                     p.rect_filled(
                         Rect::from_min_max(pos2(bar_r.left(), ty - base_bh * 0.5), pos2(hx, ty + base_bh * 0.5)),
                         CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+                        Color32::from_rgba_unmultiplied(180, 180, 180, 110),
                     );
                 }
             }
