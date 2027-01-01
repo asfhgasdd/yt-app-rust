@@ -220,9 +220,13 @@ impl AudioEngine {
 
     pub fn seek(&self, seconds: f64) {
         let clamped = seconds.max(0.0);
-        self.shared
-            .position_ms
-            .store((clamped * 1000.0) as u64, Ordering::Relaxed);
+        let ms = (clamped * 1000.0) as u64;
+        // Update base_time_ms & played_frames TOGETHER with position_ms so the WASAPI audio
+        // callback NEVER overwrites position_ms back to the pre-seek timestamp while seeking!
+        self.shared.base_time_ms.store(ms, Ordering::Relaxed);
+        self.shared.played_frames.store(0, Ordering::Relaxed);
+        self.shared.position_ms.store(ms, Ordering::Relaxed);
+        self.shared.ring.lock().clear();
         self.shared.ring_space.notify_all();
         let _ = self.cmd_tx.send(EngineCommand::Seek(clamped));
     }

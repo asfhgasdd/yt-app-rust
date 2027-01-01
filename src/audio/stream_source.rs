@@ -333,18 +333,30 @@ impl HttpRangeMediaSource {
         self.store.0.lock().total_len
     }
 
-    /// Spawn background prefetch tasks for the next `PREFETCH_AHEAD` chunks beyond `cur_chunk`.
+    /// Spawn background prefetch tasks for the next `PREFETCH_AHEAD` chunks beyond `cur_chunk`,
+    /// capped at 4 concurrent in-flight prefetches so rapid seeks never flood `googlevideo.com`!
     fn schedule_prefetch_from(&self, cur_chunk: u64) {
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let total_len = self.total_len();
+        let (total_len, in_flight_count) = {
+            let st = self.store.0.lock();
+            (st.total_len, st.in_flight.len())
+        };
+        if in_flight_count >= 4 {
+            return;
+        }
+        let mut budget = 4usize.saturating_sub(in_flight_count);
         for delta in 1..=self.prefetch_ahead {
+            if budget == 0 {
+                break;
+            }
             let next_idx = cur_chunk + delta;
             if total_len > 0 && next_idx * self.chunk_size >= total_len {
                 break;
             }
             self.spawn_chunk_fetch(next_idx);
+            budget -= 1;
         }
     }
 
@@ -559,6 +571,22 @@ async fn fetch_subrange_async(
     end: u64,
     cancel: &Arc<AtomicBool>,
 ) -> io::Result<(Vec<u8>, Option<u64>, bool)> {
+    // YouTube's googlevideo.com CDN rejects HTTP `Range:` headers at large seek offsets (>1MB)
+    // with HTTP 403 Forbidden; official YouTube clients ALWAYS use the `&range=START-END` query param!
+    let is_googlevideo = url.contains("googlevideo.com");
+    let clen_from_url = if is_googlevideo {
+        url.split(['?', '&'])
+            .find_map(|kv| kv.strip_prefix("clen="))
+            .and_then(|v| v.parse::<u64>().ok())
+    } else {
+        None
+    };
+    let req_url = if is_googlevideo {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}range={start}-{end}")
+    } else {
+        url.to_string()
+    };
     let range_header = format!("bytes={start}-{end}");
     let mut last_err = String::new();
     let mut got_403 = false;
@@ -568,28 +596,33 @@ async fn fetch_subrange_async(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Stream cancelled"));
         }
 
-        let res = client
-            .get(url)
+        let mut req = client
+            .get(&req_url)
             .header(USER_AGENT, ua)
-            .header(RANGE, &range_header)
-            .timeout(std::time::Duration::from_secs(16))
-            .send()
-            .await;
+            .timeout(std::time::Duration::from_secs(16));
+        if !is_googlevideo {
+            req = req.header(RANGE, &range_header);
+        }
+        let res = req.send().await;
 
         match res {
             Ok(resp) if resp.status().is_success() => {
                 let is_200 = resp.status() == reqwest::StatusCode::OK;
-                let content_range_total = resp
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.rsplit('/').next())
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .or_else(|| if is_200 { resp.content_length() } else { None });
+                let was_full_200 = is_200 && !is_googlevideo;
+                let content_range_total = if is_googlevideo {
+                    clen_from_url
+                } else {
+                    resp.headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.rsplit('/').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .or_else(|| if is_200 { resp.content_length() } else { None })
+                };
 
                 match resp.bytes().await {
                     Ok(b) if !b.is_empty() => {
-                        return Ok((b.to_vec(), content_range_total, is_200));
+                        return Ok((b.to_vec(), content_range_total, was_full_200));
                     }
                     Ok(_) => {
                         last_err = "Empty body returned by CDN".to_string();

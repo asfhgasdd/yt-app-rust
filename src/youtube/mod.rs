@@ -1150,10 +1150,12 @@ impl YouTubeClient {
         // Never block stream resolution on GET youtube.com bootstrap (saves 800-2300ms on cold launch!);
         // ANDROID_VR works immediately with or without visitorData.
         let vd = self.state.read().visitor_data.clone();
+        // VISIONOS returns direct VP9 (up to 4K/HDR) + M4A URLs with full byte-range seek support
+        // (HTTP 200/206 at any offset!), whereas ANDROID_VR returns HTTP 403 past ~1 MB on seeks!
         let clients: &[(&str, &str, &str)] = &[
-            ("ANDROID_VR", "1.65.10", ANDROID_VR_UA),
             ("VISIONOS", "0.1", VISIONOS_UA),
             ("IOS", "20.10.4", IOS_UA),
+            ("ANDROID_VR", "1.65.10", ANDROID_VR_UA),
         ];
 
         let mut last_err = "Could not resolve playable streams".to_string();
@@ -1192,9 +1194,9 @@ impl YouTubeClient {
             let video_res = collect_all_video_formats(&val, ua);
 
             if let (Ok(audio), Ok(vbundle)) = (audio_res, video_res) {
-                // ANDROID_VR returns direct playable CDN URLs directly; skip the extra sequential
-                // 64-byte HTTP RTT probe on the happy path to cut ~150-200ms off every video click!
-                if cname == "ANDROID_VR" {
+                // VISIONOS returns direct playable CDN URLs with full seek support; skip the extra
+                // sequential 64-byte HTTP RTT probe on the happy path to save ~150-200ms per video!
+                if cname == "VISIONOS" {
                     return Ok((audio, vbundle));
                 }
                 // Quick 64-byte probe for fallback clients to confirm stream URL isn't 403
@@ -1319,23 +1321,24 @@ fn collect_all_video_formats(root: &Value, user_agent: &str) -> Result<VideoStre
         }
     }
 
-    // Also mark the highest-bitrate 1080p format as Enhanced Bitrate candidate if multiple 1080p streams exist
-    let max_1080_br = streams
+    // Only mark 1080p Enhanced Bitrate on actual YouTube 1080p Premium streams (itag 616 / VP9 / AV1),
+    // never on legacy H.264 (which naturally has ~1.5x higher bitrate than VP9 at the same quality!).
+    let max_1080_vp9 = streams
         .iter()
-        .filter(|s| s.height == 1080)
+        .filter(|s| s.height == 1080 && s.codec == VideoCodec::Vp9)
         .map(|s| s.bitrate)
         .max()
         .unwrap_or(0);
-    let min_1080_br = streams
+    let min_1080_vp9 = streams
         .iter()
-        .filter(|s| s.height == 1080)
+        .filter(|s| s.height == 1080 && s.codec == VideoCodec::Vp9)
         .map(|s| s.bitrate)
         .min()
         .unwrap_or(0);
-    if max_1080_br > 0 && max_1080_br >= min_1080_br.saturating_mul(14) / 10 {
+    if max_1080_vp9 > 0 && max_1080_vp9 >= min_1080_vp9.saturating_mul(14) / 10 {
         if let Some(top) = streams
             .iter_mut()
-            .find(|s| s.height == 1080 && s.bitrate == max_1080_br)
+            .find(|s| s.height == 1080 && s.codec == VideoCodec::Vp9 && s.bitrate == max_1080_vp9)
         {
             top.is_premium_bitrate = true;
         }
@@ -1882,6 +1885,29 @@ mod live_audit_tests {
                 let tf_pre = std::time::Instant::now();
                 let _ = dec3.read_next_frame(&gp).expect("prewarmed vp9 f1");
                 println!("[PROFILE] PREWARMED-0RTT + RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open_pre, tf_pre.elapsed().as_millis(), t_pre.elapsed().as_millis());
+                first_dec = Some(dec3);
+            }
+            // Multi-skip seek audit on the active opened GPU decoder!
+            if let Some(mut dec_seek) = first_dec.take() {
+                for &target_ms in &[60_000u64, 150_000, 15_000, 90_000, 0] {
+                    let ts = std::time::Instant::now();
+                    let ok = dec_seek.seek(target_ms);
+                    let f = dec_seek.read_next_frame(&gp);
+                    println!(
+                        "[SEEK AUDIT] target={}ms -> seek_ok={} read={:?}ms (elapsed={}ms)",
+                        target_ms,
+                        ok,
+                        f.as_ref().ok().and_then(|o| o.as_ref().map(|fr| fr.pts_ms)),
+                        ts.elapsed().as_millis()
+                    );
+                    assert!(ok, "seek({target_ms}) returned false");
+                    let fr = f.expect("read_next_frame errored after seek").expect("unexpected EOF after seek");
+                    assert!(
+                        fr.pts_ms <= target_ms + 8_000,
+                        "seek({target_ms}) landed way too far ahead: {}ms",
+                        fr.pts_ms
+                    );
+                }
             }
             if let Some(h264) = bundle.streams.iter().find(|s| s.codec == crate::model::VideoCodec::H264 && s.height == 1080) {
                 let t3 = std::time::Instant::now();
