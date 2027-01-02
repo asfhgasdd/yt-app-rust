@@ -2,16 +2,16 @@ use parking_lot::{Condvar, Mutex};
 use reqwest::header::{RANGE, USER_AGENT};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
-pub const AUDIO_CHUNK_SIZE: u64 = 64 * 1024;
-pub const VIDEO_CHUNK_SIZE: u64 = 64 * 1024;
-const CHUNK_SIZE: u64 = AUDIO_CHUNK_SIZE; // 64 KB (~4s of 128 kbps audio -> ultra-fast startup)
-const MAX_CACHED_CHUNKS: usize = 64; // Hard cap: 4 MB RAM max per active stream
-const PREFETCH_AHEAD: u64 = 6; // Keep next 6 chunks (~24s) prefetched over warm H2 connection
+pub const AUDIO_CHUNK_SIZE: u64 = 128 * 1024; // 128 KB (~8s of 128 kbps AAC in 1 single H2 request)
+pub const VIDEO_CHUNK_SIZE: u64 = 512 * 1024; // 512 KB (8x fewer HTTP requests on 1080p60/4K60, full header+GOP in 1 RTT!)
+const CHUNK_SIZE: u64 = AUDIO_CHUNK_SIZE;
+const MAX_CACHED_CHUNKS: usize = 48; // ~6 MB RAM max for audio stream
+const PREFETCH_AHEAD: u64 = 6; // Keep next 6 chunks (~48s of audio) prefetched over warm H2 connection
 
 struct PrewarmedEntry {
     chunk0: Vec<u8>,
@@ -85,7 +85,7 @@ pub fn prewarm_stream_chunk0(
                     r.ok().filter(|(b, _)| !b.is_empty()).map(|(b, _)| (idx, b))
                 });
                 let mut cache = prewarm_cache().lock();
-                while cache.entries.len() >= 6 {
+                while cache.entries.len() >= 4 {
                     if let Some(oldest) = cache
                         .entries
                         .iter()
@@ -126,17 +126,16 @@ fn take_prewarmed_chunks(url: &str, chunk_size: u64) -> Option<(Vec<u8>, Option<
 struct ChunkStore {
     chunks: HashMap<u64, Vec<u8>>,
     lru: VecDeque<u64>,
-    in_flight: HashSet<u64>,
+    /// Maps in-flight `chunk_idx -> seek_epoch` so stale prefetches from before a seek
+    /// never block concurrency slots for the new seek target!
+    in_flight: HashMap<u64, u64>,
     errors: HashMap<u64, (io::ErrorKind, String)>,
     total_len: u64,
     active_chunk: u64,
 }
 
-/// Seekable HTTP Range-backed MediaSource with **asynchronous lookahead prefetching**.
-///
-/// While Symphonia decodes chunk `N`, chunks `N + 1` and `N + 2` are downloaded concurrently
-/// on the Tokio runtime into a bounded 4 MB LRU cache. Crossing chunk boundaries is an
-/// instant `0 ms` memory read, eliminating mid-song audio cutouts completely.
+/// Seekable HTTP Range-backed MediaSource with **asynchronous lookahead prefetching**
+/// and **seek-epoch priority cancellation**.
 pub struct HttpRangeMediaSource {
     client: reqwest::Client,
     rt: tokio::runtime::Handle,
@@ -146,8 +145,10 @@ pub struct HttpRangeMediaSource {
     chunk_size: u64,
     max_cached_chunks: usize,
     prefetch_ahead: u64,
+    max_concurrent: usize,
     store: Arc<(Mutex<ChunkStore>, Condvar)>,
     buffered_frac_bits: Arc<AtomicU32>,
+    seek_epoch: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -170,11 +171,12 @@ impl HttpRangeMediaSource {
             CHUNK_SIZE,
             MAX_CACHED_CHUNKS,
             PREFETCH_AHEAD,
+            3,
         )
     }
 
-    /// Ultra-fast startup tuning for 1080p/1440p/4K60 HDR/8K video streams (192 KB chunks,
-    /// warm H2 lookahead of 4 chunks + tail Cues/moov prefetch, ~9 MB LRU cache).
+    /// High-throughput streaming tuning for 1080p/1440p/4K60 HDR/8K video streams:
+    /// 512 KB chunks, 6 concurrent HTTP/2 streams, 12-chunk (6 MB) lookahead, 32 MB LRU cache.
     pub fn open_for_video(
         client: reqwest::Client,
         rt: tokio::runtime::Handle,
@@ -204,8 +206,9 @@ impl HttpRangeMediaSource {
             known_len,
             cancel,
             VIDEO_CHUNK_SIZE,
-            128,
-            10,
+            64,
+            12,
+            6,
         );
         // Spawn chunk 0 AND tail chunk (WebM Cues / MP4 moov) concurrently over HTTP/2
         // if not already prewarmed in RAM, so MF container open completes in 1 single RTT!
@@ -214,12 +217,12 @@ impl HttpRangeMediaSource {
             (st.chunks.contains_key(&0), st.total_len)
         };
         if !has_0 {
-            src.spawn_chunk_fetch(0);
+            src.spawn_chunk_fetch(0, true);
         }
         if total_len > VIDEO_CHUNK_SIZE {
             let last_idx = (total_len - 1) / VIDEO_CHUNK_SIZE;
             if last_idx > 0 && !src.store.0.lock().chunks.contains_key(&last_idx) {
-                src.spawn_chunk_fetch(last_idx);
+                src.spawn_chunk_fetch(last_idx, true);
             }
         }
         src
@@ -236,6 +239,7 @@ impl HttpRangeMediaSource {
         chunk_size: u64,
         max_cached_chunks: usize,
         prefetch_ahead: u64,
+        max_concurrent: usize,
     ) -> Self {
         let mut chunks = HashMap::new();
         let mut lru = VecDeque::new();
@@ -255,7 +259,7 @@ impl HttpRangeMediaSource {
             Mutex::new(ChunkStore {
                 chunks,
                 lru,
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
                 errors: HashMap::new(),
                 total_len,
                 active_chunk: 0,
@@ -264,6 +268,7 @@ impl HttpRangeMediaSource {
         ));
 
         let buffered_frac_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let seek_epoch = Arc::new(AtomicU64::new(0));
         let src = Self {
             client,
             rt,
@@ -273,8 +278,10 @@ impl HttpRangeMediaSource {
             chunk_size,
             max_cached_chunks,
             prefetch_ahead,
+            max_concurrent,
             store,
             buffered_frac_bits,
+            seek_epoch,
             cancel,
         };
         src.update_buffered_metric();
@@ -301,6 +308,7 @@ impl HttpRangeMediaSource {
         chunk_size: u64,
         max_cached_chunks: usize,
         prefetch_ahead: u64,
+        max_concurrent: usize,
     ) -> Result<Self, String> {
         Self::new_unopened(
             client,
@@ -312,6 +320,7 @@ impl HttpRangeMediaSource {
             chunk_size,
             max_cached_chunks,
             prefetch_ahead,
+            max_concurrent,
         )
         .finish_open()
     }
@@ -337,7 +346,7 @@ impl HttpRangeMediaSource {
         if discovered_total > self.chunk_size {
             let last_chunk = (discovered_total - 1) / self.chunk_size;
             if last_chunk > self.prefetch_ahead {
-                self.spawn_chunk_fetch(last_chunk);
+                self.spawn_chunk_fetch(last_chunk, true);
             }
         }
         Ok(self)
@@ -347,20 +356,23 @@ impl HttpRangeMediaSource {
         self.store.0.lock().total_len
     }
 
-    /// Spawn background prefetch tasks for the next `PREFETCH_AHEAD` chunks beyond `cur_chunk`,
-    /// capped at 4 concurrent in-flight prefetches so rapid seeks never flood `googlevideo.com`!
+    /// Spawn background prefetch tasks for the next `prefetch_ahead` chunks beyond `cur_chunk`,
+    /// counting only in-flight tasks from the current `seek_epoch` so seeks NEVER stall behind
+    /// old prefetches!
     fn schedule_prefetch_from(&self, cur_chunk: u64) {
         if self.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let (total_len, in_flight_count) = {
+        let cur_epoch = self.seek_epoch.load(Ordering::Relaxed);
+        let (total_len, active_in_flight) = {
             let st = self.store.0.lock();
-            (st.total_len, st.in_flight.len())
+            let count = st.in_flight.values().filter(|&&ep| ep == cur_epoch).count();
+            (st.total_len, count)
         };
-        if in_flight_count >= 4 {
+        if active_in_flight >= self.max_concurrent {
             return;
         }
-        let mut budget = 4usize.saturating_sub(in_flight_count);
+        let mut budget = self.max_concurrent.saturating_sub(active_in_flight);
         for delta in 1..=self.prefetch_ahead {
             if budget == 0 {
                 break;
@@ -369,8 +381,9 @@ impl HttpRangeMediaSource {
             if total_len > 0 && next_idx * self.chunk_size >= total_len {
                 break;
             }
-            self.spawn_chunk_fetch(next_idx);
-            budget -= 1;
+            if self.spawn_chunk_fetch(next_idx, false) {
+                budget -= 1;
+            }
         }
     }
 
@@ -381,9 +394,15 @@ impl HttpRangeMediaSource {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Stream cancelled"));
         }
 
-        {
+        let jumped = {
             let mut st = self.store.0.lock();
+            let prev = st.active_chunk;
+            let did_jump = chunk_idx.abs_diff(prev) > 2;
+            if did_jump {
+                self.seek_epoch.fetch_add(1, Ordering::Relaxed);
+            }
             st.active_chunk = chunk_idx;
+            update_buffered_atomic(&st, self.chunk_size, &self.buffered_frac_bits);
             if st.chunks.contains_key(&chunk_idx) {
                 touch_chunk_lru(&mut st.lru, chunk_idx);
                 return Ok(());
@@ -393,9 +412,15 @@ impl HttpRangeMediaSource {
             }
             // Clear any stale error from a prior attempt on this chunk
             st.errors.remove(&chunk_idx);
-        }
+            did_jump
+        };
 
-        self.spawn_chunk_fetch(chunk_idx);
+        // Always prioritize the directly demanded chunk (immune to epoch cancellation)
+        self.spawn_chunk_fetch(chunk_idx, true);
+        if jumped {
+            // Immediately pipeline the next chunks right after the seek target in parallel!
+            self.schedule_prefetch_from(chunk_idx);
+        }
 
         let (lock, cv) = &*self.store;
         let mut st = lock.lock();
@@ -410,7 +435,7 @@ impl HttpRangeMediaSource {
             if let Some((kind, msg)) = st.errors.remove(&chunk_idx) {
                 return Err(io::Error::new(kind, msg));
             }
-            if !st.in_flight.contains(&chunk_idx) {
+            if !st.in_flight.contains_key(&chunk_idx) {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Chunk fetch finished without data",
@@ -420,16 +445,18 @@ impl HttpRangeMediaSource {
         }
     }
 
-    fn spawn_chunk_fetch(&self, chunk_idx: u64) {
+    /// Returns `true` if a new fetch task was spawned (false if already cached or in-flight).
+    fn spawn_chunk_fetch(&self, chunk_idx: u64, urgent: bool) -> bool {
+        let my_epoch = self.seek_epoch.load(Ordering::Relaxed);
         let known_total = {
             let mut st = self.store.0.lock();
-            if st.chunks.contains_key(&chunk_idx) || st.in_flight.contains(&chunk_idx) {
-                return;
+            if st.chunks.contains_key(&chunk_idx) || st.in_flight.contains_key(&chunk_idx) {
+                return false;
             }
             if st.total_len > 0 && chunk_idx * self.chunk_size >= st.total_len {
-                return;
+                return false;
             }
-            st.in_flight.insert(chunk_idx);
+            st.in_flight.insert(chunk_idx, my_epoch);
             st.errors.remove(&chunk_idx);
             st.total_len
         };
@@ -439,11 +466,19 @@ impl HttpRangeMediaSource {
         let ua = self.user_agent.clone();
         let store = Arc::clone(&self.store);
         let buffered_frac_bits = Arc::clone(&self.buffered_frac_bits);
+        let seek_epoch = Arc::clone(&self.seek_epoch);
         let cancel = Arc::clone(&self.cancel);
         let chunk_size = self.chunk_size;
         let max_cached_chunks = self.max_cached_chunks;
 
         self.rt.spawn(async move {
+            // Drop stale non-urgent prefetches immediately if the user already seeked elsewhere
+            if !urgent && seek_epoch.load(Ordering::Relaxed) != my_epoch {
+                let (lock, cv) = &*store;
+                lock.lock().in_flight.remove(&chunk_idx);
+                cv.notify_all();
+                return;
+            }
             let res = fetch_chunk_async(
                 &client,
                 &url,
@@ -488,6 +523,7 @@ impl HttpRangeMediaSource {
             }
             cv.notify_all();
         });
+        true
     }
 }
 
@@ -769,7 +805,7 @@ impl Seek for HttpRangeMediaSource {
         self.pos = new_pos as u64;
         // Proactively warm the target chunk on seek for snappy scrubbing
         let target_chunk = self.pos / self.chunk_size;
-        self.spawn_chunk_fetch(target_chunk);
+        self.spawn_chunk_fetch(target_chunk, true);
         Ok(self.pos)
     }
 }

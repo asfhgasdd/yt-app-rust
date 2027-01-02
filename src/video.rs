@@ -516,6 +516,7 @@ fn video_worker_loop(
                             if seek_backend(backend, target_ms) {
                                 publish_initial(
                                     backend,
+                                    target_ms,
                                     &latest_frame,
                                     &active_stats,
                                     &target_w,
@@ -595,7 +596,7 @@ fn video_worker_loop(
                                 continue;
                             }
                             *active_stats.lock() = Some(stats);
-                            publish_initial(&mut backend, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
+                            publish_initial(&mut backend, start_pos_ms, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
                             active = Some(backend);
                         }
                         Err(e) => {
@@ -628,7 +629,7 @@ fn video_worker_loop(
                             start_pos_ms,
                         ) {
                             Ok(mut dec) => {
-                                if let Ok(Some(first)) = dec.read_next_frame(&gp) {
+                                if let Ok(Some(first)) = dec.read_next_frame(&gp, start_pos_ms) {
                                     let stats = ActiveVideoStats {
                                         src_width: dec.width,
                                         src_height: dec.height,
@@ -661,7 +662,7 @@ fn video_worker_loop(
                                         fps_window_start: Instant::now(),
                                         fps_window_count: 0,
                                     };
-                                    publish_initial(&mut backend, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
+                                    publish_initial(&mut backend, start_pos_ms, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
                                     active = Some(backend);
                                 }
                             }
@@ -694,7 +695,7 @@ fn video_worker_loop(
             if drift > 900 && last_seek_at.elapsed() >= Duration::from_millis(300) {
                 last_seek_at = Instant::now();
                 if seek_backend(backend, cur_audio_ms) {
-                    publish_initial(backend, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
+                    publish_initial(backend, cur_audio_ms, &latest_frame, &active_stats, &target_w, &target_h, &upscale_mode_u8, &vsr_strength, &cas_sharpness_bits, &hdr_mode_u8);
                 }
             } else {
                 thread::sleep(Duration::from_millis(25));
@@ -715,20 +716,22 @@ fn video_worker_loop(
             last_seek_at = Instant::now();
             consecutive_read_errors = 0;
             let seeked = seek_backend(backend, cur_audio_ms);
+            if seeked {
+                publish_initial(
+                    backend,
+                    cur_audio_ms,
+                    &latest_frame,
+                    &active_stats,
+                    &target_w,
+                    &target_h,
+                    &upscale_mode_u8,
+                    &vsr_strength,
+                    &cas_sharpness_bits,
+                    &hdr_mode_u8,
+                );
+                last_published_at = Instant::now();
+            }
             if looped_wrap {
-                if seeked {
-                    publish_initial(
-                        backend,
-                        &latest_frame,
-                        &active_stats,
-                        &target_w,
-                        &target_h,
-                        &upscale_mode_u8,
-                        &vsr_strength,
-                        &cas_sharpness_bits,
-                        &hdr_mode_u8,
-                    );
-                }
                 // Fallback for streams whose GPU/CPU demuxer cannot seek(0) after EOS:
                 // reopen cleanly at 0ms in-place so Shorts video ALWAYS loops seamlessly!
                 let still_eof = match backend {
@@ -763,6 +766,7 @@ fn video_worker_loop(
                                 *active_stats.lock() = Some(stats);
                                 publish_initial(
                                     &mut fresh,
+                                    0,
                                     &latest_frame,
                                     &active_stats,
                                     &target_w,
@@ -795,7 +799,15 @@ fn video_worker_loop(
                 buffered_frac_bits.store(decoder.buffered_fraction().to_bits(), Ordering::Relaxed);
                 if queued_frame.is_none() && !decoder.eof {
                     let gp = read_gpu_params();
-                    match decoder.read_next_frame(&gp) {
+                    let now_ms = audio_pos_ms.load(Ordering::Relaxed);
+                    // If video fell >110ms behind audio, skip GPU processing & CPU readback on
+                    // late frames inside DXVA VRAM so playback snaps straight back to full FPS!
+                    let skip_before = if now_ms > *last_pts_ms + 110 {
+                        now_ms.saturating_sub(35)
+                    } else {
+                        0
+                    };
+                    match decoder.read_next_frame(&gp, skip_before) {
                         Ok(Some(f)) => {
                             consecutive_read_errors = 0;
                             *queued_frame = Some(f);
@@ -827,6 +839,7 @@ fn video_worker_loop(
                                             *active_stats.lock() = Some(stats);
                                             publish_initial(
                                                 &mut fresh,
+                                                cur_audio_ms,
                                                 &latest_frame,
                                                 &active_stats,
                                                 &target_w,
@@ -975,7 +988,7 @@ fn open_best_online_backend(
                 start_pos_ms,
                 reusable_ctx.take(),
             ) {
-                Ok(mut dec) => match dec.read_next_frame(&gp) {
+                Ok(mut dec) => match dec.read_next_frame(&gp, start_pos_ms) {
                     Ok(Some(first)) => {
                         let stats = ActiveVideoStats {
                             src_width: dec.width.max(stream.width),
@@ -1081,6 +1094,7 @@ fn open_best_online_backend(
 #[allow(clippy::too_many_arguments)]
 fn publish_initial(
     backend: &mut ActiveBackend,
+    target_pts_ms: u64,
     latest_frame: &Arc<Mutex<Option<SharedVideoFrame>>>,
     _active_stats: &Arc<Mutex<Option<ActiveVideoStats>>>,
     target_w: &Arc<AtomicU32>,
@@ -1109,7 +1123,7 @@ fn publish_initial(
             };
             let frame_opt = queued_frame
                 .take()
-                .or_else(|| decoder.read_next_frame(&gp).ok().flatten());
+                .or_else(|| decoder.read_next_frame(&gp, target_pts_ms).ok().flatten());
             if let Some(frame) = frame_opt {
                 *last_pts_ms = frame.pts_ms;
                 *frame_seq += 1;
@@ -1539,7 +1553,7 @@ mod tests {
                     hdr_mode: plan.effective_hdr,
                 };
                 while frames < 60 {
-                    if decoder.read_next_frame(&gp2).expect("frame").is_none() {
+                    if decoder.read_next_frame(&gp2, 0).expect("frame").is_none() {
                         break;
                     }
                     frames += 1;

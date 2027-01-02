@@ -44,11 +44,13 @@ impl YouTubeClient {
             .user_agent(DESKTOP_UA)
             .timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
             .http2_adaptive_window(true)
-            .http2_initial_stream_window_size(2 * 1024 * 1024)
-            .http2_initial_connection_window_size(4 * 1024 * 1024)
+            .http2_initial_stream_window_size(4 * 1024 * 1024)
+            .http2_initial_connection_window_size(16 * 1024 * 1024)
             .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
             .build()
             .expect("Failed building reqwest client");
 
@@ -1731,13 +1733,13 @@ mod live_audit_tests {
             let mut dec = opened.expect("GPU decoder should open a live YouTube stream");
             let mut pts_list = Vec::new();
             for _ in 0..20 {
-                let f = dec.read_next_frame(&gp).expect("read_next_frame failed").expect("unexpected EOF");
+                let f = dec.read_next_frame(&gp, 0).expect("read_next_frame failed").expect("unexpected EOF");
                 pts_list.push(f.pts_ms);
             }
             println!("GPU 20 FRAMES PTS: {:?}..{:?}", pts_list.first(), pts_list.last());
             assert!(pts_list.last().unwrap() > pts_list.first().unwrap(), "PTS must advance");
             assert!(dec.seek(0), "seek(0) should succeed");
-            let f0 = dec.read_next_frame(&gp).expect("read after seek(0)").expect("frame after seek(0)");
+            let f0 = dec.read_next_frame(&gp, 0).expect("read after seek(0)").expect("frame after seek(0)");
             println!("AFTER SEEK(0) PTS: {}ms", f0.pts_ms);
             assert!(f0.pts_ms <= 200, "seek(0) should land near 0ms, got {}ms", f0.pts_ms);
         }
@@ -1823,7 +1825,7 @@ mod live_audit_tests {
                     Ok(mut dec) => {
                         let open_ms = t_c.elapsed().as_millis();
                         let t_f1 = std::time::Instant::now();
-                        let f1 = dec.read_next_frame(&gp);
+                        let f1 = dec.read_next_frame(&gp, 0);
                         println!(
                             "[PROFILE] cand[{idx}] {} {}p@{}fps: open={} ms, first_frame={} ms (ok={})",
                             s.codec.label(),
@@ -1862,7 +1864,7 @@ mod live_audit_tests {
                 ).map_err(|(e, _)| e).expect("recycled vp9 failed");
                 let open2 = t2.elapsed().as_millis();
                 let tf2 = std::time::Instant::now();
-                let _ = dec2.read_next_frame(&gp).expect("recycled vp9 f1");
+                let _ = dec2.read_next_frame(&gp, 0).expect("recycled vp9 f1");
                 println!("[PROFILE] RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open2, tf2.elapsed().as_millis(), t2.elapsed().as_millis());
 
                 // Compare PREWARMED-RAM + RECYCLED-GPU (hovered video / next Short / Autoplay Next!)
@@ -1883,7 +1885,7 @@ mod live_audit_tests {
                 ).map_err(|(e, _)| e).expect("prewarmed vp9 failed");
                 let open_pre = t_pre.elapsed().as_millis();
                 let tf_pre = std::time::Instant::now();
-                let _ = dec3.read_next_frame(&gp).expect("prewarmed vp9 f1");
+                let _ = dec3.read_next_frame(&gp, 0).expect("prewarmed vp9 f1");
                 println!("[PROFILE] PREWARMED-0RTT + RECYCLED-GPU VP9 1080p: open={} ms, first_frame={} ms (TOTAL={} ms)", open_pre, tf_pre.elapsed().as_millis(), t_pre.elapsed().as_millis());
                 first_dec = Some(dec3);
             }
@@ -1892,7 +1894,7 @@ mod live_audit_tests {
                 for &target_ms in &[60_000u64, 150_000, 15_000, 90_000, 0] {
                     let ts = std::time::Instant::now();
                     let ok = dec_seek.seek(target_ms);
-                    let f = dec_seek.read_next_frame(&gp);
+                    let f = dec_seek.read_next_frame(&gp, target_ms);
                     println!(
                         "[SEEK AUDIT] target={}ms -> seek_ok={} read={:?}ms (elapsed={}ms)",
                         target_ms,
@@ -1918,7 +1920,7 @@ mod live_audit_tests {
                     Ok(mut dec3) => {
                         let open3 = t3.elapsed().as_millis();
                         let tf3 = std::time::Instant::now();
-                        let _ = dec3.read_next_frame(&gp);
+                        let _ = dec3.read_next_frame(&gp, 0);
                         println!("[PROFILE] WARM H264 1080p: open={} ms, first_frame={} ms", open3, tf3.elapsed().as_millis());
                     }
                     Err(e) => println!("[PROFILE] H264 1080p skipped in {} ms ({e})", t3.elapsed().as_millis()),

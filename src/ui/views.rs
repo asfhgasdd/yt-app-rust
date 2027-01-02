@@ -238,7 +238,8 @@ pub struct ViewCtx<'a> {
     pub auth_status: Option<&'a (bool, String)>,
 }
 
-/// Paints YouTube's authentic centered white indeterminate spinning circle (`.ytp-spinner`).
+/// Paints YouTube's authentic centered white indeterminate spinning circle (`.ytp-spinner`)
+/// with a soft multi-layer drop shadow so it remains crisp over bright video frames.
 fn paint_youtube_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, time_secs: f64) {
     let t = time_secs as f32;
     let base_angle = t * std::f32::consts::TAU * 0.78;
@@ -249,6 +250,18 @@ fn paint_youtube_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, tim
     for i in 0..=segs {
         let a = base_angle + sweep * (i as f32 / segs as f32);
         pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+    // Subtle soft drop shadow (keeps spinner legible on bright frames without a harsh outline)
+    let shadow_layers: &[(f32, f32, u8)] = &[
+        (9.5, 1.2, 14),
+        (6.5, 1.0, 24),
+    ];
+    for &(sw, dy, alpha) in shadow_layers {
+        let spts: Vec<egui::Pos2> = pts.iter().map(|pt| pos2(pt.x, pt.y + dy)).collect();
+        p.add(egui::Shape::line(
+            spts,
+            Stroke::new(sw, Color32::from_rgba_unmultiplied(0, 0, 0, alpha)),
+        ));
     }
     p.add(egui::Shape::line(
         pts,
