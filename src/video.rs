@@ -4,7 +4,7 @@
 //! Lanczos3, and seamless live frame sharing with our Picture-in-Picture window!
 
 use crate::audio::stream_source::HttpRangeMediaSource;
-use crate::hardware::{pin_current_thread_to_efficiency, ActiveDecodePlan, HardwareProfile};
+use crate::hardware::{ActiveDecodePlan, HardwareProfile};
 use crate::model::{HdrMode, ResolvedVideoStream, UpscaleMode, VideoCodec};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
@@ -82,7 +82,9 @@ pub struct VideoEngine {
     generation: Arc<AtomicU64>,
     cancel_current: Arc<Mutex<Arc<AtomicBool>>>,
     audio_pos_ms: Arc<AtomicU64>,
+    audio_clock_anchor: Arc<Mutex<(u64, Instant)>>,
     audio_playing: Arc<AtomicBool>,
+    wake_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
     target_w: Arc<AtomicU32>,
     target_h: Arc<AtomicU32>,
     upscale_mode_u8: Arc<AtomicU8>,
@@ -99,12 +101,14 @@ pub struct VideoEngine {
 }
 
 impl VideoEngine {
-    pub fn new(http: reqwest::Client, rt: tokio::runtime::Handle, hw: HardwareProfile) -> Self {
+    pub fn new(http: reqwest::Client, rt: tokio::runtime::Handle, _hw: HardwareProfile) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<VideoCmd>();
         let generation = Arc::new(AtomicU64::new(0));
         let cancel_current = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let audio_pos_ms = Arc::new(AtomicU64::new(0));
+        let audio_clock_anchor = Arc::new(Mutex::new((0u64, Instant::now())));
         let audio_playing = Arc::new(AtomicBool::new(false));
+        let wake_window: Arc<Mutex<Option<Arc<winit::window::Window>>>> = Arc::new(Mutex::new(None));
         let target_w = Arc::new(AtomicU32::new(1920));
         let target_h = Arc::new(AtomicU32::new(1080));
         let upscale_mode_u8 = Arc::new(AtomicU8::new(0));
@@ -119,7 +123,9 @@ impl VideoEngine {
         let g = Arc::clone(&generation);
         let c = Arc::clone(&cancel_current);
         let pos = Arc::clone(&audio_pos_ms);
+        let anchor = Arc::clone(&audio_clock_anchor);
         let play = Arc::clone(&audio_playing);
+        let wake = Arc::clone(&wake_window);
         let tw = Arc::clone(&target_w);
         let th = Arc::clone(&target_h);
         let um = Arc::clone(&upscale_mode_u8);
@@ -134,8 +140,9 @@ impl VideoEngine {
         let worker = thread::Builder::new()
             .name("yt-video-engine".into())
             .spawn(move || {
-                pin_current_thread_to_efficiency(&hw);
-                video_worker_loop(cmd_rx, http, rt, g, c, pos, play, tw, th, um, vs, cs, hm, lf, st, bf, act);
+                // Let Windows Thread Director schedule video decode/readback naturally on P-cores
+                // for 1080p60/1440p60/4K60 so AVX2 GPU readback never bottlenecks on E-cores!
+                video_worker_loop(cmd_rx, http, rt, g, c, pos, anchor, play, wake, tw, th, um, vs, cs, hm, lf, st, bf, act);
             })
             .expect("Failed spawning video thread");
 
@@ -144,7 +151,9 @@ impl VideoEngine {
             generation,
             cancel_current,
             audio_pos_ms,
+            audio_clock_anchor,
             audio_playing,
+            wake_window,
             target_w,
             target_h,
             upscale_mode_u8,
@@ -161,8 +170,17 @@ impl VideoEngine {
         }
     }
 
+    /// Register the main `winit` window so `VideoEngine` wakes the UI thread immediately
+    /// when a decoded frame is ready (zero WaitUntil polling latency!).
+    pub fn set_wake_window(&self, win: Arc<winit::window::Window>) {
+        *self.wake_window.lock() = Some(win);
+    }
+
     pub fn sync_audio_clock(&self, pos_ms: u64, is_playing: bool) {
-        self.audio_pos_ms.store(pos_ms, Ordering::Relaxed);
+        let prev = self.audio_pos_ms.swap(pos_ms, Ordering::Relaxed);
+        if prev != pos_ms || !is_playing {
+            *self.audio_clock_anchor.lock() = (pos_ms, Instant::now());
+        }
         self.audio_playing.store(is_playing, Ordering::Relaxed);
     }
 
@@ -170,6 +188,7 @@ impl VideoEngine {
     pub fn seek_ms(&self, target_ms: u64) {
         let gen = self.generation.load(Ordering::SeqCst);
         self.audio_pos_ms.store(target_ms, Ordering::Relaxed);
+        *self.audio_clock_anchor.lock() = (target_ms, Instant::now());
         let _ = self.cmd_tx.send(VideoCmd::Seek {
             generation: gen,
             target_ms,
@@ -413,7 +432,9 @@ fn video_worker_loop(
     generation: Arc<AtomicU64>,
     cancel_current: Arc<Mutex<Arc<AtomicBool>>>,
     audio_pos_ms: Arc<AtomicU64>,
+    audio_clock_anchor: Arc<Mutex<(u64, Instant)>>,
     audio_playing: Arc<AtomicBool>,
+    wake_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
     target_w: Arc<AtomicU32>,
     target_h: Arc<AtomicU32>,
     upscale_mode_u8: Arc<AtomicU8>,
@@ -425,6 +446,20 @@ fn video_worker_loop(
     buffered_frac_bits: Arc<AtomicU32>,
     active_flag: Arc<AtomicBool>,
 ) {
+    let smooth_audio_ms = || -> u64 {
+        let playing = audio_playing.load(Ordering::Relaxed);
+        let (base_ms, at) = *audio_clock_anchor.lock();
+        if playing {
+            base_ms.saturating_add((at.elapsed().as_millis() as u64).min(55))
+        } else {
+            audio_pos_ms.load(Ordering::Relaxed)
+        }
+    };
+    let notify_ui = || {
+        if let Some(ref win) = *wake_window.lock() {
+            win.request_redraw();
+        }
+    };
     let mut active: Option<ActiveBackend> = None;
     let mut last_online: Option<(u64, Vec<ResolvedVideoStream>, ActiveDecodePlan)> = None;
     let mut last_seek_at = Instant::now() - Duration::from_secs(5);
@@ -862,13 +897,17 @@ fn video_worker_loop(
                     }
                 }
                 let Some(ref f) = queued_frame else {
-                    thread::sleep(Duration::from_millis(if decoder.eof { 6 } else { 14 }));
+                    thread::sleep(Duration::from_millis(if decoder.eof { 6 } else { 10 }));
                     continue;
                 };
-                let now_audio_ms = audio_pos_ms.load(Ordering::Relaxed);
-                if f.pts_ms > now_audio_ms + 8 {
-                    let wait_ms = (f.pts_ms - now_audio_ms).min(10);
-                    thread::sleep(Duration::from_millis(wait_ms));
+                let now_audio_ms = smooth_audio_ms();
+                if f.pts_ms > now_audio_ms + 3 {
+                    let diff = f.pts_ms - now_audio_ms;
+                    if diff > 4 {
+                        thread::sleep(Duration::from_millis((diff - 2).min(6)));
+                    } else {
+                        thread::yield_now();
+                    }
                     continue;
                 }
                 let frame = queued_frame.take().unwrap();
@@ -894,6 +933,7 @@ fn video_worker_loop(
                     image: Arc::new(frame.image),
                     frame_seq: *frame_seq,
                 });
+                notify_ui();
 
                 if fps_window_start.elapsed() >= Duration::from_secs(1) {
                     let elapsed = fps_window_start.elapsed().as_secs_f32().max(0.1);

@@ -1093,6 +1093,10 @@ impl YtApp {
             is_playing: self.audio.is_playing(),
             pos_secs: self.audio.position_secs(),
             dur_secs: self.audio.duration_secs(),
+            buffered_frac: self.video.buffered_fraction(),
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            speed: self.settings.playback_speed,
             upscale_enabled: self.active_plan.effective_upscale.is_enabled(),
             vsr_hardware_active,
             gaming_mode: self.is_gaming,
@@ -1297,6 +1301,26 @@ impl YtApp {
         while let Some(ev) = self.pip.try_recv_event() {
             match ev {
                 PipEvent::TogglePlayPause => self.audio.toggle_play_pause(),
+                PipEvent::ToggleMute => {
+                    self.settings.muted = !self.settings.muted;
+                    self.audio.set_muted(self.settings.muted);
+                    self.save_settings();
+                }
+                PipEvent::CycleSpeed => {
+                    let cur = self.settings.playback_speed;
+                    let next = if cur < 1.15 {
+                        1.25
+                    } else if cur < 1.4 {
+                        1.5
+                    } else if cur < 1.9 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    self.settings.playback_speed = next;
+                    self.audio.set_playback_speed(next);
+                    self.save_settings();
+                }
                 PipEvent::SeekDelta(d) => {
                     let t = (self.audio.position_secs() + d).clamp(0.0, self.audio.duration_secs().max(0.0));
                     self.audio.seek_secs(t);
@@ -3784,6 +3808,7 @@ impl ApplicationHandler for YtApp {
         let win = Arc::new(event_loop.create_window(attrs).expect("Failed creating window"));
         #[cfg(windows)]
         apply_win32_dark_chrome(&win);
+        self.video.set_wake_window(Arc::clone(&win));
 
         if let Some(mhz) = win.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
             let hz = (mhz as f64 / 1000.0).clamp(30.0, 240.0);
@@ -4083,6 +4108,20 @@ impl ApplicationHandler for YtApp {
             }
             WindowEvent::RedrawRequested => {
                 if self.window_visible {
+                    // Pull any newly decoded frame right before painting for zero extra-frame latency!
+                    if self.video.poll_texture(&self.egui_ctx) {
+                        if self.awaiting_video_first_frame.take().is_some() {
+                            self.video_loading = false;
+                            self.audio.play();
+                            let sync_ms = (self.audio.position_secs().max(0.0) * 1000.0) as u64;
+                            self.video.sync_audio_clock(sync_ms, true);
+                        }
+                        if self.pip.is_open() {
+                            if let Some(frame) = self.video.latest_shared_frame() {
+                                self.pip.push_frame(frame);
+                            }
+                        }
+                    }
                     self.render_frame();
                 }
             }

@@ -20,8 +20,43 @@ mod video_gpu;
 mod video_upscale;
 mod youtube;
 
+#[cfg(windows)]
+struct WinTimerPeriodGuard;
+
+#[cfg(windows)]
+impl WinTimerPeriodGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    // Switch Windows OS timer resolution from 15.625ms -> 1ms so 60/120/144fps video pacing
+    // and winit WaitUntil wakeups never overshoot by 15ms+!
+    #[cfg(windows)]
+    let _timer_guard = WinTimerPeriodGuard::acquire();
 
     // Detect Intel E-cores / AMD X3D CCDs / iGPU+dGPU immediately at startup
     let hw = hardware::HardwareProfile::detect();
