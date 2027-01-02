@@ -177,8 +177,9 @@ mod win32_pip {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{
-        GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, StretchDIBits, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+        BeginPaint, EndPaint, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, StretchDIBits,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -188,9 +189,10 @@ mod win32_pip {
         SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
         GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, LWA_ALPHA, MSG,
         PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        SW_SHOWNOACTIVATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -352,9 +354,31 @@ mod win32_pip {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        if msg == WM_PAINT {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
+            PIP_STATE.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(st) = borrow.as_mut() {
+                        st.dirty = true;
+                    }
+                }
+            });
+            return 0;
+        }
+
         let mut handled = false;
         PIP_STATE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+            // Use try_borrow_mut() so synchronous Win32 notifications (WM_WINDOWPOSCHANGING,
+            // WM_SHOWWINDOW, WM_SIZE, etc.) dispatched during SetWindowPos/ShowWindow NEVER
+            // panic with RefCell BorrowError and kill the PiP worker thread!
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return;
+            };
             let Some(st) = borrow.as_mut() else {
                 return;
             };
@@ -694,7 +718,7 @@ mod win32_pip {
                         break;
                     }
                     PipCmd::Open { settings, hud } => {
-                        PIP_STATE.with(|cell| {
+                        let open_geom = PIP_STATE.with(|cell| {
                             if let Some(st) = cell.borrow_mut().as_mut() {
                                 st.settings = settings;
                                 st.hud = hud;
@@ -716,35 +740,55 @@ mod win32_pip {
                                     bottom: y + h,
                                 };
                                 snap_rect_to_edges(&mut r, work, st.settings.snap_margin_px);
-                                unsafe {
-                                    SetWindowPos(
-                                        hwnd,
-                                        HWND_TOPMOST,
-                                        r.left,
-                                        r.top,
-                                        r.right - r.left,
-                                        r.bottom - r.top,
-                                        SWP_NOACTIVATE,
-                                    );
-                                    apply_ghost_and_opacity(st);
-                                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                }
                                 st.visible = true;
                                 st.dirty = true;
-                                emit_resize_event(st);
+                                Some((r, st.settings.click_through_ghost, st.settings.opacity))
+                            } else {
+                                None
                             }
                         });
+                        // Execute Win32 window visibility/position calls OUTSIDE the RefCell borrow!
+                        if let Some((r, ghost, opacity)) = open_geom {
+                            unsafe {
+                                let base_ex = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED) as i32;
+                                let ex = if ghost { base_ex | (WS_EX_TRANSPARENT as i32) } else { base_ex };
+                                if GetWindowLongW(hwnd, GWL_EXSTYLE) != ex {
+                                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
+                                }
+                                let alpha = (opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
+                                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    r.left,
+                                    r.top,
+                                    r.right - r.left,
+                                    r.bottom - r.top,
+                                    SWP_NOACTIVATE,
+                                );
+                                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            }
+                            PIP_STATE.with(|cell| {
+                                if let Some(st) = cell.borrow_mut().as_mut() {
+                                    let w = (r.right - r.left).max(1) as usize;
+                                    let h = (r.bottom - r.top).max(1) as usize;
+                                    paint_pip_window(st, w, h);
+                                    st.dirty = false;
+                                    emit_resize_event(st);
+                                }
+                            });
+                        }
                     }
                     PipCmd::Close => {
                         PIP_STATE.with(|cell| {
                             if let Some(st) = cell.borrow_mut().as_mut() {
                                 st.visible = false;
                                 st.frame = None;
-                                unsafe {
-                                    ShowWindow(hwnd, SW_HIDE);
-                                }
                             }
                         });
+                        unsafe {
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
                     }
                     PipCmd::UpdateFrame(f) => {
                         PIP_STATE.with(|cell| {
